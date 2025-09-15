@@ -377,7 +377,7 @@ class CounterfactualPipeline:
     def run_complete_pipeline(self, n_series: int = 200, length: int = 80,
                             back_horizon: int = 20, horizon: int = 5,
                             model_names: List[str] = ['gru', 'nbeats'],
-                            desired_change: float = 0.2, n_cf_samples: int = 30) -> Dict:
+                            desired_change: float = 0.2, n_cf_samples: int = 10) -> Dict:
         """
         Run the complete counterfactual forecasting pipeline.
         
@@ -414,7 +414,7 @@ class CounterfactualPipeline:
         dataset = self.prepare_data(df, back_horizon, horizon)
         
         # 3. Train models
-        models = self.train_models(dataset, model_names, epochs=30, batch_size=32)
+        models = self.train_models(dataset, model_names, epochs=10, batch_size=32)
         
         # 4. Generate counterfactuals
         cf_results = self.generate_counterfactuals(

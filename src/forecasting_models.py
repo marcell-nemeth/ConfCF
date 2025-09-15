@@ -5,7 +5,7 @@ Includes GRU, Seq2Seq, WaveNet, and N-Beats implementations.
 
 import tensorflow as tf
 import numpy as np
-from nbeats_keras.model import NBeatsNet
+# from nbeats_keras.model import NBeatsNet
 import tfts
 from helper_utils import reset_seeds
 
