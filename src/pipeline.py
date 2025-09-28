@@ -14,6 +14,59 @@ from helper_utils import DataLoader, forecast_metrics, cf_metrics, reset_seeds
 from forecasting_models import ForecastingModels, train_forecasting_model, generate_bounds
 from forecastcf import ForecastCF, BaselineShiftCF, BaselineNNCF
 from visualization import CFVisualization
+from mapie.regression import TimeSeriesRegressor
+
+
+class StepPredictor():
+    """
+    Lightweight wrapper that exposes a single-step predict interface
+    required by conformal regressors. It delegates to the trained
+    multi-step forecasting model and selects one horizon step.
+    """
+    def __init__(self, model_name_inner, trained_model_inner, step_index):
+        self.model_name_inner = model_name_inner
+        self.trained_model_inner = trained_model_inner
+        self.step_index = step_index
+        # Some conformal wrappers check this attribute
+        self.is_fitted_ = True
+
+    def fit(self, X, y):
+        # No-op to satisfy scikit-learn style API
+        return self
+
+    def predict(self, X):
+        if self.model_name_inner == 'nbeats':
+            y_pred = self.trained_model_inner.models["forecast"].predict(X)
+        else:
+            y_pred = self.trained_model_inner.predict(X)
+        # y_pred shape: (N, H, 1) -> select step and squeeze to (N,)
+        return y_pred[:, self.step_index, 0]
+
+    def get_params(self, deep: bool = True):
+        """Return estimator parameters, following scikit-learn API."""
+        params = {
+            'model_name_inner': self.model_name_inner,
+            'trained_model_inner': self.trained_model_inner,
+            'step_index': self.step_index,
+        }
+        # Optionally expand nested estimator params
+        if deep and hasattr(self.trained_model_inner, 'get_params'):
+            nested = self.trained_model_inner.get_params(deep=True)
+            # Keep nested params under namespaced keys
+            for key, value in nested.items():
+                params[f'trained_model_inner__{key}'] = value
+        return params
+
+    def set_params(self, **params):
+        """Set estimator parameters, following scikit-learn API."""
+        for key, value in params.items():
+            if '__' in key:
+                prefix, sub_key = key.split('__', 1)
+                if prefix == 'trained_model_inner' and hasattr(self.trained_model_inner, 'set_params'):
+                    self.trained_model_inner.set_params(**{sub_key: value})
+            elif hasattr(self, key):
+                setattr(self, key, value)
+        return self
 
 
 class CounterfactualPipeline:
@@ -107,9 +160,10 @@ class CounterfactualPipeline:
     
     def train_models(self, dataset: DataLoader, 
                     model_names: List[str] = ['gru', 'nbeats'],
-                    epochs: int = 50, batch_size: int = 32) -> Dict:
+                    epochs: int = 50, batch_size: int = 32,
+                    conformal_alpha: Optional[float] = 0.1) -> Dict:
         """
-        Train multiple forecasting models.
+        Train multiple forecasting models and (optionally) calibrate split-conformal intervals.
         
         Parameters:
         -----------
@@ -121,6 +175,9 @@ class CounterfactualPipeline:
             Number of training epochs
         batch_size : int
             Training batch size
+        conformal_alpha : Optional[float]
+            If not None, compute split-conformal intervals at level 1-alpha
+            using the validation split as calibration.
             
         Returns:
         --------
@@ -128,21 +185,21 @@ class CounterfactualPipeline:
             Dictionary of trained models and their performance
         """
         print("Training forecasting models...")
-        
+
         models = {}
         back_horizon = dataset.X_train.shape[1]
         horizon = dataset.Y_train.shape[1]
-        
+
         for model_name in model_names:
             print(f"\nTraining {model_name.upper()} model...")
             reset_seeds(self.random_state)
-            
+
             # Get model
             model = ForecastingModels.get_model(
                 model_name, back_horizon, horizon, 
                 learning_rate=0.001, random_state=self.random_state
             )
-            
+
             # Train model
             trained_model = train_forecasting_model(
                 model, dataset.X_train, dataset.Y_train,
@@ -150,24 +207,64 @@ class CounterfactualPipeline:
                 epochs=epochs, batch_size=batch_size,
                 random_state=self.random_state
             )
-            
+
             # Evaluate model
             if model_name == 'nbeats':
-                Y_pred = trained_model.models["forecast"].predict(dataset.X_test)
+                Y_pred_test = trained_model.models["forecast"].predict(dataset.X_test)
+                Y_pred_val = trained_model.models["forecast"].predict(dataset.X_val)
             else:
-                Y_pred = trained_model.predict(dataset.X_test)
-            
-            smape, mase = forecast_metrics(dataset, Y_pred)
-            
-            models[model_name] = {
+                Y_pred_test = trained_model.predict(dataset.X_test)
+                Y_pred_val = trained_model.predict(dataset.X_val)
+
+            smape, mase = forecast_metrics(dataset, Y_pred_test)
+
+            model_entry = {
                 'model': trained_model,
                 'smape': smape,
                 'mase': mase,
-                'predictions': Y_pred
+                'predictions': Y_pred_test
             }
-            
+
+            # MAPIE calibration (per-horizon) using TimeSeriesRegressor
+            if conformal_alpha is not None:
+                confidence_level = 1.0 - conformal_alpha
+                step_regressors = []
+                y_hat = np.zeros_like(Y_pred_test)
+                lower = np.zeros_like(Y_pred_test)
+                upper = np.zeros_like(Y_pred_test)
+
+                for h_idx in range(horizon):
+                    wrapper_h = StepPredictor(model_name, trained_model, h_idx)
+                    tsr = TimeSeriesRegressor(
+                        estimator=wrapper_h,
+                        method="enbpi",   # EnbPI recommended for time series
+                        agg_function="mean",
+                        n_jobs=-1
+                    )
+                    tsr.fit(dataset.X_val, dataset.Y_val[:, h_idx, 0])
+                    y_pred_h, pis_h = tsr.predict(
+                        dataset.X_test, confidence_level=confidence_level, ensemble=True
+                    )
+
+                    y_hat[:, h_idx, 0] = y_pred_h
+                    lower[:, h_idx, 0] = pis_h[:, 0, 0]
+                    upper[:, h_idx, 0] = pis_h[:, 1, 0]
+                    step_regressors.append(tsr)
+
+                model_entry.update({
+                    'mapie': {
+                        'alpha': conformal_alpha,
+                        'confidence_level': confidence_level,
+                        'estimators': step_regressors,
+                        'y_hat': y_hat,
+                        'lower': lower,
+                        'upper': upper,
+                    }
+                })
+
+            models[model_name] = model_entry
             print(f"{model_name.upper()} - sMAPE: {smape:.4f}, MASE: {mase:.4f}")
-        
+
         return models
     
     def generate_counterfactuals(self, models: Dict, dataset: DataLoader,
@@ -253,6 +350,21 @@ class CounterfactualPipeline:
             
             # Get predictions for counterfactuals
             cf_predictions = cf_model_target.predict(cf_samples)
+            # If MAPIE is available, compute CF prediction intervals
+            cf_cp_lower, cf_cp_upper, cf_cp_label = None, None, None
+            if 'mapie' in model_info:
+                estimators = model_info['mapie']['estimators']
+                confidence_level = model_info['mapie']['confidence_level']
+                N = cf_predictions.shape[0]
+                H = cf_predictions.shape[1]
+                cf_cp_lower = np.zeros_like(cf_predictions)
+                cf_cp_upper = np.zeros_like(cf_predictions)
+                for h_idx in range(H):
+                    scr = estimators[h_idx]
+                    y_hat_h, pis_h = scr.predict(cf_samples, confidence_level=confidence_level, ensemble=True)
+                    cf_cp_lower[:, h_idx, 0] = pis_h[:, 0, 0]
+                    cf_cp_upper[:, h_idx, 0] = pis_h[:, 1, 0]
+                cf_cp_label = f"MAPIE Interval ({int(confidence_level * 100)}%)"
             
             # Evaluate counterfactuals
             input_indices = range(0, dataset.X_train.shape[1])
@@ -270,13 +382,30 @@ class CounterfactualPipeline:
                 'proximity': proximity,
                 'compactness': compactness,
                 'step_validity_auc': cumsum_auc,
-                'losses': losses
+                'losses': losses,
+                'cp_lower': cf_cp_lower,
+                'cp_upper': cf_cp_upper,
+                'cp_label': cf_cp_label,
             }
             
             # Baseline Shift
             baseline_shift = BaselineShiftCF(desired_percent_change=desired_change)
             cf_samples_shift = baseline_shift.transform(X_test_subset)
             cf_predictions_shift = cf_model_target.predict(cf_samples_shift)
+            # BaselineShift CF MAPIE intervals if available
+            bs_cp_lower, bs_cp_upper, bs_cp_label = None, None, None
+            if 'mapie' in model_info:
+                estimators = model_info['mapie']['estimators']
+                confidence_level = model_info['mapie']['confidence_level']
+                H = cf_predictions_shift.shape[1]
+                bs_cp_lower = np.zeros_like(cf_predictions_shift)
+                bs_cp_upper = np.zeros_like(cf_predictions_shift)
+                for h_idx in range(H):
+                    scr = estimators[h_idx]
+                    y_hat_h, pis_h = scr.predict(cf_samples, confidence_level=confidence_level, ensemble=True)
+                    bs_cp_lower[:, h_idx, 0] = pis_h[:, 0, 0]
+                    bs_cp_upper[:, h_idx, 0] = pis_h[:, 1, 0]
+                bs_cp_label = f"MAPIE Interval ({int(confidence_level * 100)}%)"
             
             validity_shift, proximity_shift, compactness_shift, _, _, cumsum_auc_shift = cf_metrics(
                 desired_max_lst, desired_min_lst, X_test_subset, cf_samples_shift,
@@ -289,7 +418,10 @@ class CounterfactualPipeline:
                 'validity': validity_shift,
                 'proximity': proximity_shift,
                 'compactness': compactness_shift,
-                'step_validity_auc': cumsum_auc_shift
+                'step_validity_auc': cumsum_auc_shift,
+                'cp_lower': bs_cp_lower,
+                'cp_upper': bs_cp_upper,
+                'cp_label': bs_cp_label,
             }
             
             print(f"ForecastCF - Validity: {validity:.3f}, Proximity: {proximity:.3f}")
@@ -346,6 +478,13 @@ class CounterfactualPipeline:
             # Get original predictions
             original_predictions = cf_model_target.predict(self.X_test_subset[:n_examples])
             
+            # Prefer CF MAPIE intervals (from ForecastCF results)
+            cf_method_key = 'ForecastCF'
+            cf_cp = results[model_name].get(cf_method_key, {})
+            cp_lower_all = cf_cp.get('cp_lower')
+            cp_upper_all = cf_cp.get('cp_upper')
+            cp_label = cf_cp.get('cp_label')
+            
             examples = []
             for i in range(n_examples):
                 example = {
@@ -356,6 +495,11 @@ class CounterfactualPipeline:
                     'upper_bound': self.desired_max_lst[i],
                     'lower_bound': self.desired_min_lst[i]
                 }
+                if (cp_lower_all is not None) and (cp_upper_all is not None):
+                    example['cp_lower'] = cp_lower_all[i]
+                    example['cp_upper'] = cp_upper_all[i]
+                    if cp_label is not None:
+                        example['cp_label'] = cp_label
                 examples.append(example)
             
             self.visualizer.plot_multiple_counterfactuals(examples, self.back_horizon, n_examples)
@@ -371,13 +515,17 @@ class CounterfactualPipeline:
                     example['upper_bound'],
                     example['lower_bound'],
                     self.back_horizon,
-                    f"Interactive CF Example - {model_name.upper()}"
+                    f"Interactive CF Example - {model_name.upper()}",
+                    cp_lower=example.get('cp_lower'),
+                    cp_upper=example.get('cp_upper'),
+                    cp_label=example.get('cp_label', 'Conformal Interval'),
                 )
     
     def run_complete_pipeline(self, n_series: int = 200, length: int = 80,
                             back_horizon: int = 20, horizon: int = 5,
                             model_names: List[str] = ['gru', 'nbeats'],
-                            desired_change: float = 0.2, n_cf_samples: int = 10) -> Dict:
+                            desired_change: float = 0.2, n_cf_samples: int = 10,
+                            conformal_alpha: Optional[float] = 0.1) -> Dict:
         """
         Run the complete counterfactual forecasting pipeline.
         
@@ -397,6 +545,8 @@ class CounterfactualPipeline:
             Desired change percentage for counterfactuals
         n_cf_samples : int
             Number of samples to use for counterfactual generation
+        conformal_alpha : Optional[float]
+            If not None, compute and attach split-conformal intervals (1-alpha) using validation as calibration.
             
         Returns:
         --------
@@ -413,8 +563,8 @@ class CounterfactualPipeline:
         # 2. Prepare data
         dataset = self.prepare_data(df, back_horizon, horizon)
         
-        # 3. Train models
-        models = self.train_models(dataset, model_names, epochs=10, batch_size=32)
+        # 3. Train models (+ optional conformal intervals)
+        models = self.train_models(dataset, model_names, epochs=10, batch_size=32, conformal_alpha=conformal_alpha)
         
         # 4. Generate counterfactuals
         cf_results = self.generate_counterfactuals(
@@ -435,7 +585,8 @@ class CounterfactualPipeline:
                 'back_horizon': back_horizon,
                 'horizon': horizon,
                 'desired_change': desired_change,
-                'n_cf_samples': n_cf_samples
+                'n_cf_samples': n_cf_samples,
+                'conformal_alpha': conformal_alpha,
             }
         }
         
