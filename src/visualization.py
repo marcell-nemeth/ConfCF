@@ -17,7 +17,7 @@ class CFVisualization:
     Visualization class for counterfactual forecasting results.
     """
     
-    def __init__(self, style: str = 'seaborn', figsize: Tuple[int, int] = (12, 8)):
+    def __init__(self, style: str = 'seaborn-v0_8', figsize: Tuple[int, int] = (12, 8)):
         """
         Initialize the visualization class.
         
@@ -73,10 +73,19 @@ class CFVisualization:
         plt.tight_layout()
         plt.show()
     
-    def plot_counterfactual_example(self, original: np.ndarray, counterfactual: np.ndarray,
-                                  original_pred: np.ndarray, cf_pred: np.ndarray,
-                                  upper_bound: np.ndarray, lower_bound: np.ndarray,
-                                  back_horizon: int, title: str = "Counterfactual Example"):
+    def plot_counterfactual_example(
+        self,
+        original: np.ndarray,
+        counterfactual: np.ndarray,
+        original_pred: np.ndarray,
+        cf_pred: np.ndarray,
+        upper_bound: np.ndarray,
+        lower_bound: np.ndarray,
+        back_horizon: int,
+        title: str = "Counterfactual Example",
+        conformal_upper: Optional[np.ndarray] = None,
+        conformal_lower: Optional[np.ndarray] = None,
+    ):
         """
         Plot a single counterfactual example with bounds and predictions.
         
@@ -98,6 +107,10 @@ class CFVisualization:
             Number of input time steps
         title : str
             Plot title
+        conformal_upper : np.ndarray, optional
+            Upper threshold from conformal prediction interval
+        conformal_lower : np.ndarray, optional
+            Lower threshold from conformal prediction interval
         """
         fig, ax = plt.subplots(1, 1, figsize=self.figsize)
         
@@ -117,11 +130,24 @@ class CFVisualization:
         ax.scatter(forecast_indices, cf_pred.flatten(), 
                   color='orange', s=60, label='CF Prediction', marker='s', alpha=0.8)
         
-        # Plot bounds
+        # Plot desired bounds
         ax.fill_between(forecast_indices, upper_bound.flatten(), lower_bound.flatten(),
                        alpha=0.2, color='red', label='Desired Range')
         ax.plot(forecast_indices, upper_bound.flatten(), 'r--', alpha=0.7)
         ax.plot(forecast_indices, lower_bound.flatten(), 'r--', alpha=0.7)
+
+        # Plot conformal intervals if available
+        if conformal_upper is not None and conformal_lower is not None:
+            ax.fill_between(
+                forecast_indices,
+                conformal_upper.flatten(),
+                conformal_lower.flatten(),
+                alpha=0.15,
+                color='green',
+                label='Conformal Interval',
+            )
+            ax.plot(forecast_indices, conformal_upper.flatten(), 'g-.', alpha=0.7)
+            ax.plot(forecast_indices, conformal_lower.flatten(), 'g-.', alpha=0.7)
         
         # Vertical line separating input and forecast
         ax.axvline(x=back_horizon-0.5, color='gray', linestyle=':', alpha=0.7)
@@ -162,6 +188,8 @@ class CFVisualization:
             cf_pred = example['cf_pred']
             upper_bound = example['upper_bound']
             lower_bound = example['lower_bound']
+            conformal_upper = example.get('conformal_upper')
+            conformal_lower = example.get('conformal_lower')
             
             # Time indices
             input_indices = np.arange(back_horizon)
@@ -179,11 +207,24 @@ class CFVisualization:
             ax.scatter(forecast_indices, cf_pred.flatten(), 
                       color='orange', s=60, label='CF Prediction', marker='s', alpha=0.8)
             
-            # Plot bounds
+            # Plot desired bounds
             ax.fill_between(forecast_indices, upper_bound.flatten(), lower_bound.flatten(),
                            alpha=0.2, color='red', label='Desired Range')
             ax.plot(forecast_indices, upper_bound.flatten(), 'r--', alpha=0.7)
             ax.plot(forecast_indices, lower_bound.flatten(), 'r--', alpha=0.7)
+
+            # Plot conformal interval when available
+            if conformal_upper is not None and conformal_lower is not None:
+                ax.fill_between(
+                    forecast_indices,
+                    conformal_upper.flatten(),
+                    conformal_lower.flatten(),
+                    alpha=0.15,
+                    color='green',
+                    label='Conformal Interval'
+                )
+                ax.plot(forecast_indices, conformal_upper.flatten(), 'g-.', alpha=0.7)
+                ax.plot(forecast_indices, conformal_lower.flatten(), 'g-.', alpha=0.7)
             
             # Vertical line
             ax.axvline(x=back_horizon-0.5, color='gray', linestyle=':', alpha=0.7)
@@ -234,10 +275,19 @@ class CFVisualization:
         plt.tight_layout()
         plt.show()
     
-    def plot_interactive_counterfactual(self, original: np.ndarray, counterfactual: np.ndarray,
-                                      original_pred: np.ndarray, cf_pred: np.ndarray,
-                                      upper_bound: np.ndarray, lower_bound: np.ndarray,
-                                      back_horizon: int, title: str = "Interactive Counterfactual"):
+    def plot_interactive_counterfactual(
+        self,
+        original: np.ndarray,
+        counterfactual: np.ndarray,
+        original_pred: np.ndarray,
+        cf_pred: np.ndarray,
+        upper_bound: np.ndarray,
+        lower_bound: np.ndarray,
+        conformal_upper: Optional[np.ndarray],
+        conformal_lower: Optional[np.ndarray],
+        back_horizon: int,
+        title: str = "Interactive Counterfactual",
+    ):
         """
         Create an interactive plotly visualization of counterfactual example.
         
@@ -255,6 +305,10 @@ class CFVisualization:
             Upper bound constraints
         lower_bound : np.ndarray
             Lower bound constraints
+        conformal_upper : np.ndarray, optional
+            Upper threshold from conformal interval
+        conformal_lower : np.ndarray, optional
+            Lower threshold from conformal interval
         back_horizon : int
             Number of input time steps
         title : str
@@ -311,7 +365,42 @@ class CFVisualization:
             line=dict(color='rgba(255,255,255,0)'),
             name='Desired Range'
         ))
-        
+
+        if conformal_upper is not None and conformal_lower is not None:
+            fig.add_trace(
+                go.Scatter(
+                    x=np.concatenate([forecast_indices, forecast_indices[::-1]]),
+                    y=np.concatenate([
+                        conformal_upper.flatten(),
+                        conformal_lower.flatten()[::-1],
+                    ]),
+                    fill='toself',
+                    fillcolor='rgba(0,128,0,0.15)',
+                    line=dict(color='rgba(255,255,255,0)'),
+                    name='Conformal Interval',
+                )
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=forecast_indices,
+                    y=conformal_upper.flatten(),
+                    mode='lines',
+                    name='Conformal Upper',
+                    line=dict(color='green', width=2, dash='dashdot'),
+                    showlegend=False,
+                )
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=forecast_indices,
+                    y=conformal_lower.flatten(),
+                    mode='lines',
+                    name='Conformal Lower',
+                    line=dict(color='green', width=2, dash='dashdot'),
+                    showlegend=False,
+                )
+            )
+
         # Upper bound line
         fig.add_trace(go.Scatter(
             x=forecast_indices, 
