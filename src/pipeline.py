@@ -5,13 +5,15 @@ Integrates data generation, model training, counterfactual generation, and visua
 
 import numpy as np
 import pandas as pd
-from typing import Dict, List, Tuple, Optional
+from typing import Dict, List, Tuple
 import warnings
 
 warnings.filterwarnings("ignore")
 
+from conformal_utils import conformal_prediction_loss
 from data_generation import create_synthetic_dataset
-from helper_utils import DataLoader, forecast_metrics, cf_metrics, reset_seeds
+from helper_utils import forecast_metrics, cf_metrics, reset_seeds, smooth_series
+from data_preparation import PreparedDataset, prepare_time_series_dataset
 from forecasting_models import (
     ForecastingModels,
     train_forecasting_model,
@@ -75,7 +77,7 @@ class CounterfactualPipeline:
         horizon: int = 6,
         train_size: float = 0.6,
         val_size: float = 0.2,
-    ) -> DataLoader:
+    ) -> PreparedDataset:
         """
         Prepare data for training and evaluation.
 
@@ -94,18 +96,15 @@ class CounterfactualPipeline:
 
         Returns:
         --------
-        DataLoader
-            Prepared data loader
+        PreparedDataset
+            Prepared dataset containing sliding windows and scalers
         """
         print("Preparing data for training...")
 
-        # Extract time series data (excluding pattern column)
-        time_series_data = df.drop("pattern", axis=1).values
-
-        # Create data loader
-        dataset = DataLoader(horizon, back_horizon)
-        dataset.preprocessing(
-            time_series_data,
+        dataset = prepare_time_series_dataset(
+            df,
+            back_horizon=back_horizon,
+            horizon=horizon,
             train_size=train_size,
             val_size=val_size,
             normalize=True,
@@ -120,7 +119,7 @@ class CounterfactualPipeline:
 
     def train_models(
         self,
-        dataset: DataLoader,
+        dataset: PreparedDataset,
         model_names: List[str] = ["gru", "nbeats"],
         epochs: int = 50,
         batch_size: int = 32,
@@ -130,7 +129,7 @@ class CounterfactualPipeline:
 
         Parameters:
         -----------
-        dataset : DataLoader
+        dataset : PreparedDataset
             Prepared dataset
         model_names : List[str]
             List of model names to train
@@ -197,13 +196,17 @@ class CounterfactualPipeline:
     def generate_counterfactuals(
         self,
         models: Dict,
-        dataset: DataLoader,
+        dataset: PreparedDataset,
         center: str = "median",
         desired_shift: float = 0.0,
         desired_change: float = 0.2,
         poly_order: int = 1,
         fraction_std: float = 0.5,
         n_samples: int = 50,
+        conformal_alpha: float = 0.1,
+        pred_margin_weight: float = 1.0,
+        step_weights: np.ndarray | str = "local",
+        conformal_weight: float = 1.0,
     ) -> Dict:
         """
         Generate counterfactuals using different methods.
@@ -212,7 +215,7 @@ class CounterfactualPipeline:
         -----------
         models : Dict
             Dictionary of trained models
-        dataset : DataLoader
+        dataset : PreparedDataset
             Prepared dataset
         center : str
             Center function for bounds generation
@@ -242,25 +245,39 @@ class CounterfactualPipeline:
         Y_test_subset = dataset.Y_test[:n_samples]
 
         # Generate bounds for desired predictions
-        desired_max_lst, desired_min_lst = [], []
-        for i in range(len(X_test_subset)):
-            upper, lower = generate_bounds(
-                center=center,
-                shift=desired_shift,
-                change_percent=desired_change,
-                poly_order=poly_order,
-                horizon=horizon,
-                fraction_std=fraction_std,
-                input_series=X_test_subset[i],
-            )
-            desired_max_lst.append(upper)
-            desired_min_lst.append(lower)
+        # desired_max_lst, desired_min_lst = [], []
+        # for i in range(len(X_test_subset)):
+        #     upper, lower = generate_bounds(
+        #         center=center,
+        #         shift=desired_shift,
+        #         change_percent=desired_change,
+        #         poly_order=poly_order,
+        #         horizon=horizon,
+        #         fraction_std=fraction_std,
+        #         input_series=X_test_subset[i],
+        #     )
+        #     desired_max_lst.append(upper)
+        #     desired_min_lst.append(lower)
 
         for model_name, model_info in models.items():
             print(f"\nGenerating counterfactuals for {model_name.upper()}...")
 
             model = model_info["model"]
             results[model_name] = {}
+            desired_max_lst, desired_min_lst = [], []
+            for i in range(len(X_test_subset)):
+                _, lower_threshold, upper_threshold = conformal_prediction_loss(
+                    model=model,
+                    input_data=X_test_subset[np.newaxis, i],
+                    alpha=conformal_alpha,
+                    split_ratio=0.6,
+                    return_intervals=True,
+                )
+                predicts = model(X_test_subset[np.newaxis, i])[0]
+                min_bound_lst = np.array(predicts - lower_threshold)
+                max_bound_lst = np.array(predicts + upper_threshold)
+                desired_min_lst.append(min_bound_lst)
+                desired_max_lst.append(max_bound_lst)
 
             # Get the actual model for CF generation
             if model_name == "nbeats":
@@ -272,18 +289,34 @@ class CounterfactualPipeline:
             cf_model = ForecastCF(
                 max_iter=100,
                 optimizer=tf.keras.optimizers.legacy.Adam(learning_rate=0.001),
-                pred_margin_weight=0.25,
-                step_weights=np.ones((1, dataset.X_train.shape[1], 1)),
+                pred_margin_weight=pred_margin_weight,
+                step_weights=step_weights,
+                conformal_weight=conformal_weight,
                 random_state=self.random_state,
+                conformal_alpha=conformal_alpha,
             )
             cf_model.fit(cf_model_target)
 
-            cf_samples, losses, _ = cf_model.transform(
+            cf_samples, losses, metadata = cf_model.transform(
                 X_test_subset, desired_max_lst, desired_min_lst
             )
 
             # Get predictions for counterfactuals
             cf_predictions = cf_model_target.predict(cf_samples)
+            cf_lowers, cf_uppers = [], []
+            for i in range(len(cf_samples)):
+                _, lower_threshold, upper_threshold = conformal_prediction_loss(
+                    model=model,
+                    input_data=X_test_subset[np.newaxis, i],
+                    alpha=conformal_alpha,
+                    split_ratio=0.6,
+                    return_intervals=True,
+                )
+                cf_lowers.append(lower_threshold)
+                cf_uppers.append(upper_threshold)
+            metadata["conformal_lower"] = cf_predictions - np.array(cf_lowers)
+            metadata["conformal_upper"] = cf_predictions + np.array(cf_uppers)
+            metadata["conformal_alpha"] = conformal_alpha
 
             # Evaluate counterfactuals
             input_indices = range(0, dataset.X_train.shape[1])
@@ -316,6 +349,7 @@ class CounterfactualPipeline:
                 "compactness": compactness,
                 "step_validity_auc": cumsum_auc,
                 "losses": losses,
+                "metadata": metadata,
             }
 
             # Baseline Shift
@@ -355,8 +389,13 @@ class CounterfactualPipeline:
             )
 
         # Store additional info for visualization
+        # Apply a smoothing filter (e.g., moving average) to X_test_subset
         self.X_test_subset = X_test_subset
         self.Y_test_subset = Y_test_subset
+        window_size = 8
+        self.filtered_test_subset = np.array(
+            [smooth_series(x, window_size) for x in X_test_subset]
+        )
         self.desired_max_lst = desired_max_lst
         self.desired_min_lst = desired_min_lst
         self.back_horizon = dataset.X_train.shape[1]
@@ -406,19 +445,53 @@ class CounterfactualPipeline:
             original_predictions = cf_model_target.predict(
                 self.X_test_subset[:n_examples]
             )
+            filtered_predictions = cf_model_target.predict(
+                self.filtered_test_subset[:n_examples]
+            )
+
+            forecast_cf_metadata = results[model_name]["ForecastCF"].get("metadata", {})
+            conformal_lowers = forecast_cf_metadata.get("conformal_lower")
+            conformal_uppers = forecast_cf_metadata.get("conformal_upper")
+            conformal_alpha = forecast_cf_metadata.get("conformal_alpha", 0.1)
 
             examples = []
             for i in range(n_examples):
+                _, filtered_lower_threshold, filtered_upper_threshold = (
+                    conformal_prediction_loss(
+                        model=model,
+                        input_data=self.filtered_test_subset[np.newaxis, i],
+                        alpha=conformal_alpha,
+                        split_ratio=0.6,
+                        return_intervals=True,
+                    )
+                )
+
                 example = {
                     "original": self.X_test_subset[i],
+                    "filtered": self.filtered_test_subset[i],
                     "counterfactual": results[model_name]["ForecastCF"]["cf_samples"][
                         i
                     ],
                     "original_pred": original_predictions[i],
+                    "filtered_pred": filtered_predictions[i],
                     "cf_pred": results[model_name]["ForecastCF"]["cf_predictions"][i],
                     "upper_bound": self.desired_max_lst[i],
                     "lower_bound": self.desired_min_lst[i],
+                    "filtered_upper": filtered_predictions[i]
+                    + filtered_upper_threshold,
+                    "filtered_lower": filtered_predictions[i]
+                    - filtered_lower_threshold,
                 }
+
+                if (
+                    conformal_lowers is not None
+                    and conformal_uppers is not None
+                    and len(conformal_lowers) > i
+                    and len(conformal_uppers) > i
+                ):
+                    example["conformal_lower"] = conformal_lowers[i]
+                    example["conformal_upper"] = conformal_uppers[i]
+
                 examples.append(example)
 
             self.visualizer.plot_multiple_counterfactuals(
@@ -430,13 +503,19 @@ class CounterfactualPipeline:
                 example = examples[0]
                 self.visualizer.plot_interactive_counterfactual(
                     example["original"],
+                    example["filtered"],
                     example["counterfactual"],
                     example["original_pred"],
+                    example["filtered_pred"],
                     example["cf_pred"],
                     example["upper_bound"],
                     example["lower_bound"],
+                    example["filtered_upper"],
+                    example["filtered_lower"],
                     self.back_horizon,
                     f"Interactive CF Example - {model_name.upper()}",
+                    example.get("conformal_upper"),
+                    example.get("conformal_lower"),
                 )
 
     def run_complete_pipeline(

@@ -13,7 +13,7 @@ from conformal_utils import conformal_prediction_loss
 class ForecastCF:
     """
     Explanations by generating a counterfactual sample for a desired forecasting outcome.
-    
+
     References
     ----------
     Counterfactual Explanations for Time Series Forecasting,
@@ -28,11 +28,10 @@ class ForecastCF:
         max_iter=100,
         optimizer=None,
         pred_margin_weight=1.0,
+        conformal_weight=1.0,
         step_weights="local",
         random_state=None,
         conformal_alpha=0.1,
-        distance_constraint=0.1,
-        conformal_constraint=0.1,
     ):
         """
         Parameters
@@ -45,16 +44,14 @@ class ForecastCF:
             Optimizer with a defined learning rate
         pred_margin_weight : float, optional
             Weight for prediction margin loss component
+        conformal_weight : float, optional
+            Weight for conformal loss component
         step_weights : str or np.ndarray, optional
             Weights for time steps
         random_state : int, optional
             Random seed for reproducibility
         conformal_alpha : float, optional
             Significance level for conformal prediction (default 0.1 for 90% confidence)
-        distance_constraint : float, optional
-            Upper bound for the weighted step distance d(x', x)
-        conformal_constraint : float, optional
-            Upper bound for the conformal loss W
         """
         self.optimizer_ = (
             tf.keras.optimizers.legacy.Adam(learning_rate=0.0001)
@@ -66,14 +63,13 @@ class ForecastCF:
 
         # Weights of the different loss components
         self.pred_margin_weight = pred_margin_weight
+        self.conformal_weight = conformal_weight
 
         self.step_weights = step_weights
         self.random_state = random_state
 
         # Conformal prediction parameters
         self.conformal_alpha = conformal_alpha
-        self.distance_constraint = distance_constraint
-        self.conformal_constraint = conformal_constraint
 
         self.MISSING_MAX_BOUND = np.inf
         self.MISSING_MIN_BOUND = -np.inf
@@ -81,7 +77,7 @@ class ForecastCF:
     def fit(self, model):
         """
         Fit a new counterfactual explainer to the model parameters
-        
+
         Parameters
         ----------
         model : keras.Model
@@ -93,7 +89,7 @@ class ForecastCF:
     def predict(self, x):
         """
         Compute the forecasting predictions
-        
+
         Parameters
         ----------
         x : tf.Variable
@@ -168,29 +164,16 @@ class ForecastCF:
             print(f"Warning: Conformal prediction failed: {e}")
             conformal_loss = tf.zeros(shape=())
 
-        def _apply_constraint(primary_loss, constraint_value, constraint_bound):
-            if constraint_bound is None:
-                return primary_loss
+        weighted_conformal_loss = self.conformal_weight * conformal_loss
 
-            bound_tensor = tf.cast(constraint_bound, dtype=constraint_value.dtype)
-            violation = tf.nn.relu(constraint_value - bound_tensor)
-            return primary_loss + tf.square(violation)
+        loss += weighted_steps_loss + weighted_conformal_loss
 
-        conformal_objective = _apply_constraint(
-            primary_loss=conformal_loss,
-            constraint_value=weighted_steps_loss,
-            constraint_bound=self.distance_constraint,
+        return (
+            loss,
+            forecast_margin_loss,
+            weighted_steps_loss,
+            weighted_conformal_loss,
         )
-
-        distance_objective = _apply_constraint(
-            primary_loss=weighted_steps_loss,
-            constraint_value=conformal_loss,
-            constraint_bound=self.conformal_constraint,
-        )
-
-        loss += conformal_objective + distance_objective
-
-        return loss, forecast_margin_loss, weighted_steps_loss, conformal_loss
 
     def transform(self, x, max_bound_lst=None, min_bound_lst=None):
         """
@@ -221,8 +204,6 @@ class ForecastCF:
         result_samples = np.empty(x.shape)
         losses = np.empty(x.shape[0])
         weights_all = np.empty((x.shape[0], 1, x.shape[1], x.shape[2]))
-        conformal_lowers = []
-        conformal_uppers = []
 
         for i in range(x.shape[0]):
             if i % 25 == 0:
@@ -237,27 +218,18 @@ class ForecastCF:
             min_bound = (
                 min_bound_lst[i] if min_bound_lst != None else self.MISSING_MIN_BOUND
             )
-            
-            x_sample, loss, conf_lower, conf_upper = self._transform_sample(
+
+            x_sample, loss = self._transform_sample(
                 x[np.newaxis, i], step_weights, max_bound, min_bound
             )
 
             result_samples[i] = x_sample
             losses[i] = loss
             weights_all[i] = step_weights
-            conformal_lowers.append(conf_lower)
-            conformal_uppers.append(conf_upper)
 
         print(f"{i+1} samples been transformed, in total.")
 
-        conformal_lowers = np.asarray(conformal_lowers)
-        conformal_uppers = np.asarray(conformal_uppers)
-
-        metadata = {
-            "step_weights": weights_all,
-            "conformal_lower": conformal_lowers,
-            "conformal_upper": conformal_uppers,
-        }
+        metadata = {"step_weights": weights_all}
 
         return result_samples, losses, metadata
 
@@ -269,8 +241,8 @@ class ForecastCF:
         it = 0
 
         with tf.GradientTape() as tape:
-            loss, forecast_margin_loss, weighted_steps_loss, conformal_loss = self.compute_loss(
-                x, z, step_weights, max_bound, min_bound
+            loss, forecast_margin_loss, weighted_steps_loss, conformal_loss = (
+                self.compute_loss(x, z, step_weights, max_bound, min_bound)
             )
 
         pred = self.model_(z)
@@ -284,8 +256,8 @@ class ForecastCF:
             self.optimizer_.apply_gradients([(grads, z)])
 
             with tf.GradientTape() as tape:
-                loss, forecast_margin_loss, weighted_steps_loss, conformal_loss = self.compute_loss(
-                    x, z, step_weights, max_bound, min_bound
+                loss, forecast_margin_loss, weighted_steps_loss, conformal_loss = (
+                    self.compute_loss(x, z, step_weights, max_bound, min_bound)
                 )
             it += 1
 
@@ -293,38 +265,7 @@ class ForecastCF:
 
         res = z.numpy()
 
-        forecast_length = pred.shape[1]
-        if forecast_length is None:
-            forecast_length = int(tf.shape(pred)[1].numpy())
-
-        try:
-            _, conf_lower, conf_upper = conformal_prediction_loss(
-                model=self.model_,
-                input_data=tf.cast(z, dtype=tf.float32),
-                alpha=self.conformal_alpha,
-                split_ratio=0.6,
-                return_intervals=True,
-                target_length=forecast_length,
-            )
-        except Exception as e:
-            print(f"Warning: Conformal interval computation failed: {e}")
-            conf_lower = tf.zeros_like(pred)
-            conf_upper = tf.zeros_like(pred)
-
-        lower_rank = len(conf_lower.shape)
-        upper_rank = len(conf_upper.shape)
-        lower_np = (
-            np.squeeze(conf_lower.numpy(), axis=0)
-            if lower_rank == 3
-            else conf_lower.numpy()
-        )
-        upper_np = (
-            np.squeeze(conf_upper.numpy(), axis=0)
-            if upper_rank == 3
-            else conf_upper.numpy()
-        )
-
-        return res, float(loss), lower_np, upper_np
+        return res, float(loss)
 
 
 class BaselineShiftCF:
@@ -344,7 +285,7 @@ class BaselineShiftCF:
     def transform(self, x):
         """
         Generate counterfactual explanations using shift transformation
-        
+
         Parameters
         ----------
         x : array-like of shape [n_samples, n_timestep, n_dims]
@@ -365,7 +306,7 @@ class BaselineNNCF:
     def fit(self, X_train, Y_train):
         """
         Fit the nearest neighbor model
-        
+
         Parameters
         ----------
         X_train : array-like
@@ -381,7 +322,7 @@ class BaselineNNCF:
     def transform(self, desired_max_lst, desired_min_lst):
         """
         Generate counterfactual explanations using nearest neighbor
-        
+
         Parameters
         ----------
         desired_max_lst : list

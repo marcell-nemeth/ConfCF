@@ -253,7 +253,7 @@ def cumulative_valid_steps(pred_values, max_bounds, min_bounds):
 
     valid_steps, counts = np.unique(until_steps_valid, return_counts=True)
     cumsum_counts = np.flip(np.cumsum(np.flip(counts)))
-    
+
     valid_steps, cumsum_counts = fillna_cumsum_counts(
         n_steps_total, valid_steps, cumsum_counts
     )
@@ -281,8 +281,15 @@ def fillna_cumsum_counts(n_steps_total, valid_steps, cumsum_counts):
 def reset_seeds(seed_value=39):
     import os
     import random as python_random
-    
+
     os.environ["PYTHONHASHSEED"] = str(seed_value)
     np.random.seed(seed_value)
     python_random.seed(seed_value)
     tf.random.set_seed(seed_value)
+
+
+def smooth_series(series, window=3):
+    # series shape: (back_horizon, 1) or (back_horizon,)
+    if series.ndim == 2 and series.shape[1] == 1:
+        series = series.flatten()
+    return np.convolve(series, np.ones(window) / window, mode="same").reshape(-1, 1)
