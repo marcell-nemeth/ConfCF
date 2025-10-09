@@ -207,6 +207,9 @@ class CounterfactualPipeline:
         pred_margin_weight: float = 1.0,
         step_weights: np.ndarray | str = "local",
         conformal_weight: float = 1.0,
+        use_iterative_narrowing: bool = True,
+        narrowing_iterations: int = 5,
+        narrowing_percent: float = 0.01,
     ) -> Dict:
         """
         Generate counterfactuals using different methods.
@@ -229,6 +232,20 @@ class CounterfactualPipeline:
             Fraction of standard deviation for bounds
         n_samples : int
             Number of test samples to use
+        conformal_alpha : float
+            Significance level for conformal prediction
+        pred_margin_weight : float
+            Weight for prediction margin loss
+        step_weights : np.ndarray or str
+            Weights for time steps
+        conformal_weight : float
+            Weight for conformal loss
+        use_iterative_narrowing : bool
+            Whether to use iterative conformal interval narrowing
+        narrowing_iterations : int
+            Number of narrowing iterations (default 5)
+        narrowing_percent : float
+            Percentage to narrow each side per iteration (default 0.01 for 1%)
 
         Returns:
         --------
@@ -286,19 +303,26 @@ class CounterfactualPipeline:
                 cf_model_target = model
 
             # ForecastCF
+            # Use higher conformal weight when iterative narrowing is enabled
+            effective_conformal_weight = conformal_weight * 5.0 if use_iterative_narrowing else conformal_weight
+            
             cf_model = ForecastCF(
                 max_iter=100,
                 optimizer=tf.keras.optimizers.legacy.Adam(learning_rate=0.001),
                 pred_margin_weight=pred_margin_weight,
                 step_weights=step_weights,
-                conformal_weight=conformal_weight,
+                conformal_weight=effective_conformal_weight,
                 random_state=self.random_state,
                 conformal_alpha=conformal_alpha,
+                use_iterative_narrowing=use_iterative_narrowing,
+                narrowing_iterations=narrowing_iterations,
+                narrowing_percent=narrowing_percent,
             )
             cf_model.fit(cf_model_target)
 
             cf_samples, losses, metadata = cf_model.transform(
-                X_test_subset, desired_max_lst, desired_min_lst
+                X_test_subset, desired_max_lst, desired_min_lst,
+                visualizer=self.visualizer  # Pass visualizer for plotting
             )
 
             # Get predictions for counterfactuals
@@ -312,10 +336,19 @@ class CounterfactualPipeline:
                     split_ratio=0.6,
                     return_intervals=True,
                 )
+                # Convert scalar thresholds to arrays matching prediction shape
+                if np.isscalar(lower_threshold):
+                    lower_threshold = np.full_like(cf_predictions[i], lower_threshold)
+                if np.isscalar(upper_threshold):
+                    upper_threshold = np.full_like(cf_predictions[i], upper_threshold)
+                    
                 cf_lowers.append(lower_threshold)
                 cf_uppers.append(upper_threshold)
-            metadata["conformal_lower"] = cf_predictions - np.array(cf_lowers)
-            metadata["conformal_upper"] = cf_predictions + np.array(cf_uppers)
+            
+            cf_lowers = np.array(cf_lowers)
+            cf_uppers = np.array(cf_uppers)
+            metadata["conformal_lower"] = cf_predictions - cf_lowers
+            metadata["conformal_upper"] = cf_predictions + cf_uppers
             metadata["conformal_alpha"] = conformal_alpha
 
             # Evaluate counterfactuals
@@ -441,12 +474,19 @@ class CounterfactualPipeline:
             else:
                 cf_model_target = model
 
+            # Limit n_examples to the number of available samples
+            n_available = len(self.X_test_subset)
+            n_examples_actual = min(n_examples, n_available)
+            
+            if n_examples_actual < n_examples:
+                print(f"Note: Only {n_available} samples available, showing {n_examples_actual} examples instead of {n_examples}")
+
             # Get original predictions
             original_predictions = cf_model_target.predict(
-                self.X_test_subset[:n_examples]
+                self.X_test_subset[:n_examples_actual]
             )
             filtered_predictions = cf_model_target.predict(
-                self.filtered_test_subset[:n_examples]
+                self.filtered_test_subset[:n_examples_actual]
             )
 
             forecast_cf_metadata = results[model_name]["ForecastCF"].get("metadata", {})
@@ -455,7 +495,7 @@ class CounterfactualPipeline:
             conformal_alpha = forecast_cf_metadata.get("conformal_alpha", 0.1)
 
             examples = []
-            for i in range(n_examples):
+            for i in range(n_examples_actual):
                 _, filtered_lower_threshold, filtered_upper_threshold = (
                     conformal_prediction_loss(
                         model=model,
@@ -465,6 +505,12 @@ class CounterfactualPipeline:
                         return_intervals=True,
                     )
                 )
+                
+                # Convert scalar thresholds to arrays matching prediction shape
+                if np.isscalar(filtered_lower_threshold):
+                    filtered_lower_threshold = np.full_like(filtered_predictions[i], filtered_lower_threshold)
+                if np.isscalar(filtered_upper_threshold):
+                    filtered_upper_threshold = np.full_like(filtered_predictions[i], filtered_upper_threshold)
 
                 example = {
                     "original": self.X_test_subset[i],
@@ -495,11 +541,11 @@ class CounterfactualPipeline:
                 examples.append(example)
 
             self.visualizer.plot_multiple_counterfactuals(
-                examples, self.back_horizon, n_examples
+                examples, self.back_horizon, n_examples_actual
             )
 
             # Interactive plot for first example
-            if n_examples > 0:
+            if n_examples_actual > 0:
                 example = examples[0]
                 self.visualizer.plot_interactive_counterfactual(
                     example["original"],
