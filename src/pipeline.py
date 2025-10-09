@@ -10,10 +10,10 @@ import warnings
 
 warnings.filterwarnings("ignore")
 
-from conformal_utils import conformal_prediction_loss
 from data_generation import create_synthetic_dataset
 from helper_utils import forecast_metrics, cf_metrics, reset_seeds, smooth_series
 from data_preparation import PreparedDataset, prepare_time_series_dataset
+from conformal_prediction import ConformalPredictor
 from forecasting_models import (
     ForecastingModels,
     train_forecasting_model,
@@ -203,13 +203,20 @@ class CounterfactualPipeline:
         poly_order: int = 1,
         fraction_std: float = 0.5,
         n_samples: int = 50,
-        conformal_alpha: float = 0.1,
         pred_margin_weight: float = 1.0,
         step_weights: np.ndarray | str = "local",
+        confidence_level: float = 0.9,
+        cf_target_scale: float = 1.0,
         conformal_weight: float = 1.0,
+        iterative: bool = True,
     ) -> Dict:
         """
         Generate counterfactuals using different methods.
+        
+        The desired range for counterfactual generation is automatically set to the 
+        UPPER THIRD of the conformal prediction intervals around the original predictions.
+        This targets counterfactuals that produce higher predictions within the uncertainty bounds.
+        The width can be adjusted using the cf_target_scale parameter.
 
         Parameters:
         -----------
@@ -218,22 +225,86 @@ class CounterfactualPipeline:
         dataset : PreparedDataset
             Prepared dataset
         center : str
-            Center function for bounds generation
+            [DEPRECATED - No longer used] Center function for bounds generation
         desired_shift : float
-            Desired shift parameter
+            [DEPRECATED - No longer used] Desired shift parameter
         desired_change : float
-            Desired change percentage
+            [DEPRECATED - No longer used] Desired change percentage
         poly_order : int
-            Polynomial order for trajectory
+            [DEPRECATED - No longer used] Polynomial order for trajectory
         fraction_std : float
-            Fraction of standard deviation for bounds
+            [DEPRECATED - No longer used] Fraction of standard deviation for bounds
         n_samples : int
             Number of test samples to use
+        pred_margin_weight : float
+            Weight for prediction margin loss component
+        step_weights : np.ndarray | str
+            Weights for time steps
+        confidence_level : float
+            Confidence level for conformal prediction intervals (e.g., 0.9 for 90%)
+            Controls the base width of the prediction intervals
+        cf_target_scale : float, optional
+            Scaling factor for the counterfactual target range (default: 1.0)
+            - 1.0 = Same width as conformal intervals (default)
+            - < 1.0 = Narrower than conformal intervals (e.g., 0.8 = 80% width)
+            - > 1.0 = Wider than conformal intervals (e.g., 1.2 = 120% width)
+            
+            Examples:
+            - 0.5: Target is 50% narrower (more challenging counterfactuals)
+            - 1.0: Target equals conformal interval (balanced)
+            - 1.5: Target is 50% wider (easier counterfactuals)
+        conformal_weight : float, optional
+            Weight for the conformal interval constraint in the loss function (default: 1.0)
+            This ensures that CF predictions themselves have conformal intervals that 
+            stay within the desired bounds, making counterfactuals more robust.
+            - 0.0 = No conformal constraint (only point predictions matter)
+            - 1.0 = Balanced constraint (recommended)
+            - > 1.0 = Strong constraint (CF intervals must stay within bounds)
+        iterative : bool, optional
+            Whether to use two-stage iterative refinement (default: True)
+            - True: Stage 1 targets upper third, Stage 2 refines to lower third of new interval
+            - False: Single stage targeting upper third only
 
         Returns:
         --------
         Dict
             Counterfactual results for each model and method
+            
+        Note:
+        -----
+        Two-Stage Iterative Refinement (when iterative=True):
+        
+        Stage 1 - Initial Push:
+        1. Calculate conformal prediction intervals at confidence_level
+        2. Take the UPPER THIRD of the interval (top 33% of the range)
+           - Lower bound: conf_lower + (2/3) × interval_width
+           - Upper bound: conf_upper
+           - Width: W_upper = conf_upper - upper_third_start
+        3. Generate counterfactual targeting this upper third
+        
+        Stage 2 - Refinement:
+        1. Get prediction from Stage 1 counterfactual: cf_pred_1
+        2. Create new interval of width W_upper centered on cf_pred_1:
+           - New interval: [cf_pred_1 - W_upper/2, cf_pred_1 + W_upper/2]
+        3. Take the LOWER THIRD of this new interval:
+           - Lower bound: new_lower
+           - Upper bound: new_lower + (1/3) × W_upper
+        4. Generate final counterfactual targeting this lower third
+           - Uses Stage 1 counterfactual inputs as reference (not original inputs)
+        
+        Rationale:
+        - Stage 1: Push predictions higher (optimization)
+        - Stage 2: Refine from Stage 1 inputs to be more conservative (lower third of new range)
+        - Result: Controlled optimization with built-in refinement
+        - Stage 2 uses Stage 1 CF inputs as reference, making refinement more focused
+        
+        Example with 90% confidence interval [0.8, 1.2]:
+        - Full interval width: 0.4
+        - Stage 1 target: [1.067, 1.2] (upper third)
+        - Suppose Stage 1 CF predicts 1.15
+        - W_upper = 1.2 - 1.067 = 0.133
+        - Stage 2 new interval: [1.15 - 0.067, 1.15 + 0.067] = [1.083, 1.217]
+        - Stage 2 target: [1.083, 1.128] (lower third of new interval)
         """
         print("Generating counterfactuals...")
 
@@ -244,79 +315,181 @@ class CounterfactualPipeline:
         X_test_subset = dataset.X_test[:n_samples]
         Y_test_subset = dataset.Y_test[:n_samples]
 
-        # Generate bounds for desired predictions
-        # desired_max_lst, desired_min_lst = [], []
-        # for i in range(len(X_test_subset)):
-        #     upper, lower = generate_bounds(
-        #         center=center,
-        #         shift=desired_shift,
-        #         change_percent=desired_change,
-        #         poly_order=poly_order,
-        #         horizon=horizon,
-        #         fraction_std=fraction_std,
-        #         input_series=X_test_subset[i],
-        #     )
-        #     desired_max_lst.append(upper)
-        #     desired_min_lst.append(lower)
-
         for model_name, model_info in models.items():
             print(f"\nGenerating counterfactuals for {model_name.upper()}...")
 
             model = model_info["model"]
             results[model_name] = {}
-            desired_max_lst, desired_min_lst = [], []
-            for i in range(len(X_test_subset)):
-                _, lower_threshold, upper_threshold = conformal_prediction_loss(
-                    model=model,
-                    input_data=X_test_subset[np.newaxis, i],
-                    alpha=conformal_alpha,
-                    split_ratio=0.6,
-                    return_intervals=True,
-                )
-                predicts = model(X_test_subset[np.newaxis, i])[0]
-                min_bound_lst = np.array(predicts - lower_threshold)
-                max_bound_lst = np.array(predicts + upper_threshold)
-                desired_min_lst.append(min_bound_lst)
-                desired_max_lst.append(max_bound_lst)
 
             # Get the actual model for CF generation
             if model_name == "nbeats":
                 cf_model_target = model.models["forecast"]
             else:
                 cf_model_target = model
+            
+            # Calibrate conformal predictor on validation set
+            conformal_predictor = ConformalPredictor(confidence_level=confidence_level)
+            conformal_predictor.calibrate(cf_model_target, dataset.X_val, dataset.Y_val)
+            print(f"Conformal predictor calibrated with {confidence_level*100:.0f}% confidence level")
+            print(f"Prediction interval half-width: ±{conformal_predictor.get_interval_width():.4f}")
+            
+            # Get original predictions with conformal intervals
+            original_predictions = cf_model_target.predict(X_test_subset)
+            conf_lower, conf_upper = conformal_predictor.predict_interval(original_predictions)
+            
+            # Set desired range to upper third of conformal prediction interval
+            # Upper third: from (lower + 2/3 * width) to upper
+            interval_width = conf_upper - conf_lower
+            upper_third_start = conf_lower + (2.0 / 3.0) * interval_width
+            W_upper = conf_upper - upper_third_start  # Width of upper third
+            
+            # STAGE 1: Target upper third of original interval
+            print(f"\n{'='*60}")
+            print(f"STAGE 1: Targeting UPPER THIRD of conformal interval")
+            print(f"{'='*60}")
+            
+            # Apply scaling if specified
+            if cf_target_scale != 1.0:
+                # Calculate the upper third range
+                upper_third_width = conf_upper - upper_third_start
+                
+                # Scale around the center of upper third
+                upper_third_center = (upper_third_start + conf_upper) / 2.0
+                scaled_half_width = (upper_third_width / 2.0) * cf_target_scale
+                
+                # Compute scaled bounds
+                stage1_min_lst = [upper_third_center[i] - scaled_half_width[i] for i in range(len(X_test_subset))]
+                stage1_max_lst = [upper_third_center[i] + scaled_half_width[i] for i in range(len(X_test_subset))]
+                
+                print(f"Using UPPER THIRD of conformal prediction intervals (scaled)")
+                print(f"  Base: {confidence_level*100:.0f}% confidence intervals")
+                print(f"  Target: Upper third of interval (top 33%)")
+                print(f"  Scaling: {cf_target_scale*100:.0f}% of upper third width")
+            else:
+                # Use upper third directly as desired bounds
+                stage1_min_lst = [upper_third_start[i] for i in range(len(X_test_subset))]
+                stage1_max_lst = [conf_upper[i] for i in range(len(X_test_subset))]
+                
+                print(f"Using UPPER THIRD of conformal prediction intervals")
+                print(f"  Base: {confidence_level*100:.0f}% confidence intervals")
+                print(f"  Target: Upper third of interval (top 33%)")
+                print(f"  Width: W_upper = {np.mean(W_upper):.4f}")
+                print(f"  → Pushing predictions higher...")
 
-            # ForecastCF
-            cf_model = ForecastCF(
+            # ForecastCF Stage 1
+            cf_model_stage1 = ForecastCF(
                 max_iter=100,
                 optimizer=tf.keras.optimizers.legacy.Adam(learning_rate=0.001),
                 pred_margin_weight=pred_margin_weight,
                 step_weights=step_weights,
-                conformal_weight=conformal_weight,
                 random_state=self.random_state,
-                conformal_alpha=conformal_alpha,
+                conformal_predictor=conformal_predictor,
+                conformal_weight=conformal_weight,
             )
-            cf_model.fit(cf_model_target)
+            cf_model_stage1.fit(cf_model_target)
+            
+            print(f"  Conformal constraint weight: {conformal_weight}")
+            if conformal_weight > 0:
+                print(f"  → CF predictions will respect {confidence_level*100:.0f}% confidence intervals")
 
-            cf_samples, losses, metadata = cf_model.transform(
-                X_test_subset, desired_max_lst, desired_min_lst
+            cf_samples_stage1, losses_stage1, metadata_stage1 = cf_model_stage1.transform(
+                X_test_subset, stage1_max_lst, stage1_min_lst
             )
 
-            # Get predictions for counterfactuals
-            cf_predictions = cf_model_target.predict(cf_samples)
-            cf_lowers, cf_uppers = [], []
-            for i in range(len(cf_samples)):
-                _, lower_threshold, upper_threshold = conformal_prediction_loss(
-                    model=model,
-                    input_data=X_test_subset[np.newaxis, i],
-                    alpha=conformal_alpha,
-                    split_ratio=0.6,
-                    return_intervals=True,
+            # Get predictions for Stage 1 counterfactuals
+            cf_predictions_stage1 = cf_model_target.predict(cf_samples_stage1)
+            
+            print(f"\nStage 1 Results:")
+            print(f"  Mean CF prediction: {np.mean(cf_predictions_stage1):.4f}")
+            print(f"  Mean original prediction: {np.mean(original_predictions):.4f}")
+            print(f"  Improvement: {np.mean(cf_predictions_stage1 - original_predictions):.4f}")
+            
+            # Decide on final results based on iterative flag
+            if iterative:
+                # STAGE 2: Target lower third of new interval around Stage 1 CF prediction
+                print(f"\n{'='*60}")
+                print(f"STAGE 2: Refining to LOWER THIRD of new interval")
+                print(f"{'='*60}")
+                
+                # Create new interval of width W_upper centered on Stage 1 CF prediction
+                stage2_interval_lower = cf_predictions_stage1 - W_upper / 2.0
+                stage2_interval_upper = cf_predictions_stage1 + W_upper / 2.0
+                
+                # Take lower third of this new interval
+                stage2_lower_third_upper = stage2_interval_lower + (1.0 / 3.0) * W_upper
+                
+                stage2_min_lst = [stage2_interval_lower[i] for i in range(len(X_test_subset))]
+                stage2_max_lst = [stage2_lower_third_upper[i] for i in range(len(X_test_subset))]
+                
+                print(f"Creating interval of width W_upper around Stage 1 CF predictions")
+                print(f"  Stage 1 CF mean prediction: {np.mean(cf_predictions_stage1):.4f}")
+                print(f"  New interval width: {np.mean(W_upper):.4f}")
+                print(f"  New interval: [{np.mean(stage2_interval_lower):.4f}, {np.mean(stage2_interval_upper):.4f}]")
+                print(f"  Target: LOWER THIRD [{ np.mean(stage2_min_lst):.4f}, {np.mean(stage2_max_lst):.4f}]")
+                print(f"  → Refining from Stage 1 CF inputs (not original inputs)...")
+                
+                # ForecastCF Stage 2 - Use Stage 1 counterfactuals as reference
+                cf_model_stage2 = ForecastCF(
+                    max_iter=100,
+                    optimizer=tf.keras.optimizers.legacy.Adam(learning_rate=0.001),
+                    pred_margin_weight=pred_margin_weight,
+                    step_weights=step_weights,
+                    random_state=self.random_state + 1,  # Different seed for diversity
+                    conformal_predictor=conformal_predictor,
+                    conformal_weight=conformal_weight,
                 )
-                cf_lowers.append(lower_threshold)
-                cf_uppers.append(upper_threshold)
-            metadata["conformal_lower"] = cf_predictions - np.array(cf_lowers)
-            metadata["conformal_upper"] = cf_predictions + np.array(cf_uppers)
-            metadata["conformal_alpha"] = conformal_alpha
+                cf_model_stage2.fit(cf_model_target)
+                
+                # Use Stage 1 counterfactuals as the reference for Stage 2 optimization
+                cf_samples_stage2, losses_stage2, metadata_stage2 = cf_model_stage2.transform(
+                    cf_samples_stage1, stage2_max_lst, stage2_min_lst
+                )
+                
+                # Get predictions for Stage 2 counterfactuals
+                cf_predictions_stage2 = cf_model_target.predict(cf_samples_stage2)
+                
+                print(f"\nStage 2 Results:")
+                print(f"  Mean CF prediction: {np.mean(cf_predictions_stage2):.4f}")
+                print(f"  Mean Stage 1 CF prediction: {np.mean(cf_predictions_stage1):.4f}")
+                print(f"  Adjustment: {np.mean(cf_predictions_stage2 - cf_predictions_stage1):.4f}")
+                
+                # Final results are from Stage 2
+                cf_samples = cf_samples_stage2
+                cf_predictions = cf_predictions_stage2
+                losses = losses_stage2
+                metadata = metadata_stage2
+                
+                # Store Stage 1 results for comparison/visualization
+                metadata["stage1_samples"] = cf_samples_stage1
+                metadata["stage1_predictions"] = cf_predictions_stage1
+                metadata["stage1_losses"] = losses_stage1
+                metadata["stage1_target_min"] = stage1_min_lst
+                metadata["stage1_target_max"] = stage1_max_lst
+                metadata["stage2_target_min"] = stage2_min_lst
+                metadata["stage2_target_max"] = stage2_max_lst
+                metadata["W_upper"] = W_upper
+                metadata["iterative"] = True
+                
+                print(f"\n{'='*60}")
+                print(f"TWO-STAGE REFINEMENT COMPLETE")
+                print(f"{'='*60}")
+            else:
+                # Single stage only
+                cf_samples = cf_samples_stage1
+                cf_predictions = cf_predictions_stage1
+                losses = losses_stage1
+                metadata = metadata_stage1
+                metadata["iterative"] = False
+                
+                print(f"\nSingle stage complete (iterative=False)")
+            
+            # Store desired bounds for final evaluation
+            if iterative:
+                desired_min_lst = stage2_min_lst
+                desired_max_lst = stage2_max_lst
+            else:
+                desired_min_lst = stage1_min_lst
+                desired_max_lst = stage1_max_lst
 
             # Evaluate counterfactuals
             input_indices = range(0, dataset.X_train.shape[1])
@@ -341,6 +514,13 @@ class CounterfactualPipeline:
                 label_indices,
             )
 
+            # Add conformal intervals to metadata
+            metadata["conformal_lower"] = conf_lower
+            metadata["conformal_upper"] = conf_upper
+            metadata["conformal_confidence"] = confidence_level
+            metadata["cf_target_scale"] = cf_target_scale
+            metadata["original_predictions"] = original_predictions
+            
             results[model_name]["ForecastCF"] = {
                 "cf_samples": cf_samples,
                 "cf_predictions": cf_predictions,
@@ -428,7 +608,7 @@ class CounterfactualPipeline:
                 }
 
             print(f"\nEvaluation metrics for {model_name.upper()}:")
-            self.visualizer.plot_evaluation_metrics(model_results)
+            # self.visualizer.plot_evaluation_metrics(model_results)
 
         # Plot counterfactual examples
         for model_name in list(results.keys())[:1]:  # Just first model for examples
@@ -441,56 +621,54 @@ class CounterfactualPipeline:
             else:
                 cf_model_target = model
 
-            # Get original predictions
-            original_predictions = cf_model_target.predict(
-                self.X_test_subset[:n_examples]
-            )
+            # Get predictions and conformal intervals
+            metadata = results[model_name]["ForecastCF"]["metadata"]
+            original_predictions = metadata.get("original_predictions", 
+                cf_model_target.predict(self.X_test_subset[:n_examples]))
+            conf_lower = metadata.get("conformal_lower")
+            conf_upper = metadata.get("conformal_upper")
+            conf_confidence = metadata.get("conformal_confidence", 0.9)
+            
             filtered_predictions = cf_model_target.predict(
                 self.filtered_test_subset[:n_examples]
             )
 
-            forecast_cf_metadata = results[model_name]["ForecastCF"].get("metadata", {})
-            conformal_lowers = forecast_cf_metadata.get("conformal_lower")
-            conformal_uppers = forecast_cf_metadata.get("conformal_upper")
-            conformal_alpha = forecast_cf_metadata.get("conformal_alpha", 0.1)
-
+            # Get stage1 data if iterative approach was used
+            stage1_samples = metadata.get("stage1_samples")
+            stage1_predictions = metadata.get("stage1_predictions")
+            stage1_target_min = metadata.get("stage1_target_min")
+            stage1_target_max = metadata.get("stage1_target_max")
+            is_iterative = metadata.get("iterative", False)
+            
             examples = []
             for i in range(n_examples):
-                _, filtered_lower_threshold, filtered_upper_threshold = (
-                    conformal_prediction_loss(
-                        model=model,
-                        input_data=self.filtered_test_subset[np.newaxis, i],
-                        alpha=conformal_alpha,
-                        split_ratio=0.6,
-                        return_intervals=True,
-                    )
-                )
-
                 example = {
                     "original": self.X_test_subset[i],
                     "filtered": self.filtered_test_subset[i],
-                    "counterfactual": results[model_name]["ForecastCF"]["cf_samples"][
-                        i
-                    ],
+                    "counterfactual": results[model_name]["ForecastCF"]["cf_samples"][i],
                     "original_pred": original_predictions[i],
                     "filtered_pred": filtered_predictions[i],
                     "cf_pred": results[model_name]["ForecastCF"]["cf_predictions"][i],
                     "upper_bound": self.desired_max_lst[i],
                     "lower_bound": self.desired_min_lst[i],
-                    "filtered_upper": filtered_predictions[i]
-                    + filtered_upper_threshold,
-                    "filtered_lower": filtered_predictions[i]
-                    - filtered_lower_threshold,
                 }
-
-                if (
-                    conformal_lowers is not None
-                    and conformal_uppers is not None
-                    and len(conformal_lowers) > i
-                    and len(conformal_uppers) > i
-                ):
-                    example["conformal_lower"] = conformal_lowers[i]
-                    example["conformal_upper"] = conformal_uppers[i]
+                
+                # Add conformal intervals if available
+                if conf_lower is not None and conf_upper is not None and i < len(conf_lower):
+                    example["conformal_lower"] = conf_lower[i]
+                    example["conformal_upper"] = conf_upper[i]
+                    example["conformal_confidence"] = conf_confidence
+                
+                # Add stage1 data if iterative approach was used
+                if is_iterative and stage1_samples is not None:
+                    if i < len(stage1_samples):
+                        example["stage1_input"] = stage1_samples[i]
+                    if stage1_predictions is not None and i < len(stage1_predictions):
+                        example["stage1_pred"] = stage1_predictions[i]
+                    if stage1_target_min is not None and i < len(stage1_target_min):
+                        example["stage1_lower"] = stage1_target_min[i]
+                    if stage1_target_max is not None and i < len(stage1_target_max):
+                        example["stage1_upper"] = stage1_target_max[i]
 
                 examples.append(example)
 
@@ -510,12 +688,15 @@ class CounterfactualPipeline:
                     example["cf_pred"],
                     example["upper_bound"],
                     example["lower_bound"],
-                    example["filtered_upper"],
-                    example["filtered_lower"],
                     self.back_horizon,
                     f"Interactive CF Example - {model_name.upper()}",
-                    example.get("conformal_upper"),
-                    example.get("conformal_lower"),
+                    conformal_lower=example.get("conformal_lower"),
+                    conformal_upper=example.get("conformal_upper"),
+                    conformal_confidence=example.get("conformal_confidence"),
+                    stage1_input=example.get("stage1_input"),
+                    stage1_pred=example.get("stage1_pred"),
+                    stage1_upper=example.get("stage1_upper"),
+                    stage1_lower=example.get("stage1_lower"),
                 )
 
     def run_complete_pipeline(

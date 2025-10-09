@@ -7,7 +7,6 @@ import tensorflow as tf
 import numpy as np
 from sklearn.neighbors import NearestNeighbors
 from helper_utils import remove_extra_dim, add_extra_dim
-from conformal_utils import conformal_prediction_loss
 
 
 class ForecastCF:
@@ -28,10 +27,10 @@ class ForecastCF:
         max_iter=100,
         optimizer=None,
         pred_margin_weight=1.0,
-        conformal_weight=1.0,
         step_weights="local",
         random_state=None,
-        conformal_alpha=0.1,
+        conformal_predictor=None,
+        conformal_weight=1.0,
     ):
         """
         Parameters
@@ -44,14 +43,14 @@ class ForecastCF:
             Optimizer with a defined learning rate
         pred_margin_weight : float, optional
             Weight for prediction margin loss component
-        conformal_weight : float, optional
-            Weight for conformal loss component
         step_weights : str or np.ndarray, optional
             Weights for time steps
         random_state : int, optional
             Random seed for reproducibility
-        conformal_alpha : float, optional
-            Significance level for conformal prediction (default 0.1 for 90% confidence)
+        conformal_predictor : ConformalPredictor, optional
+            Calibrated conformal predictor to ensure CF predictions stay within bounds
+        conformal_weight : float, optional
+            Weight for conformal prediction interval constraint (default: 1.0)
         """
         self.optimizer_ = (
             tf.keras.optimizers.legacy.Adam(learning_rate=0.0001)
@@ -67,9 +66,9 @@ class ForecastCF:
 
         self.step_weights = step_weights
         self.random_state = random_state
-
-        # Conformal prediction parameters
-        self.conformal_alpha = conformal_alpha
+        
+        # Conformal predictor for ensuring CF predictions have valid intervals
+        self.conformal_predictor = conformal_predictor
 
         self.MISSING_MAX_BOUND = np.inf
         self.MISSING_MIN_BOUND = -np.inf
@@ -133,6 +132,50 @@ class ForecastCF:
             tf.math.multiply(tf.math.abs(original_sample - cf_sample), step_weights)
         )
 
+    def conformal_interval_loss(self, pred, max_bound, min_bound):
+        """
+        Compute loss for conformal prediction interval constraint.
+        
+        Ensures that the conformal intervals around predictions stay within bounds.
+        This makes counterfactuals more robust by respecting uncertainty.
+        
+        Parameters
+        ----------
+        pred : tf.Tensor
+            Predictions for which to compute conformal intervals
+        max_bound : tf.Tensor
+            Upper bounds that conformal intervals should not exceed
+        min_bound : tf.Tensor
+            Lower bounds that conformal intervals should not go below
+            
+        Returns
+        -------
+        tf.Tensor
+            Loss penalizing conformal intervals that exceed bounds
+        """
+        if self.conformal_predictor is None:
+            return tf.constant(0.0)
+        
+        # Get the conformal interval half-width
+        interval_half_width = self.conformal_predictor.get_interval_width()
+        
+        # Compute conformal bounds around the prediction
+        pred_conf_lower = pred - interval_half_width
+        pred_conf_upper = pred + interval_half_width
+        
+        # Compute violations: how much the conformal intervals exceed the desired bounds
+        # Upper bound violations: conformal upper bound exceeds max_bound
+        upper_violations = tf.maximum(pred_conf_upper - max_bound, 0.0)
+        
+        # Lower bound violations: conformal lower bound goes below min_bound
+        lower_violations = tf.maximum(min_bound - pred_conf_lower, 0.0)
+        
+        # Total violation (MSE of violations)
+        total_violation = tf.reduce_mean(tf.square(upper_violations)) + \
+                          tf.reduce_mean(tf.square(lower_violations))
+        
+        return total_violation
+
     def compute_loss(
         self, original_sample, z_search, step_weights, max_bound, min_bound
     ):
@@ -143,36 +186,27 @@ class ForecastCF:
         decoded = z_search
         pred = self.model_(decoded)
 
+        # 1. Forecast margin loss: predictions should be within desired bounds
         forecast_margin_loss = self.margin_mse(pred, max_bound, min_bound)
         loss += self.pred_margin_weight * forecast_margin_loss
 
+        # 2. Proximity loss: minimize distance from original sample
         weighted_steps_loss = self.weighted_mae(
             original_sample=tf.cast(original_sample, dtype=tf.float32),
             cf_sample=tf.cast(decoded, dtype=tf.float32),
             step_weights=tf.cast(step_weights, tf.float32),
         )
-
-        try:
-            conformal_loss = conformal_prediction_loss(
-                model=self.model_,
-                input_data=decoded,
-                alpha=self.conformal_alpha,
-                split_ratio=0.6,
-                return_intervals=False,
-            )
-        except Exception as e:
-            print(f"Warning: Conformal prediction failed: {e}")
-            conformal_loss = tf.zeros(shape=())
-
-        weighted_conformal_loss = self.conformal_weight * conformal_loss
-
-        loss += weighted_steps_loss + weighted_conformal_loss
+        loss += weighted_steps_loss
+        
+        # 3. Conformal interval constraint: CF conformal intervals should stay within bounds
+        conformal_loss = self.conformal_interval_loss(pred, max_bound, min_bound)
+        loss += self.conformal_weight * conformal_loss
 
         return (
             loss,
             forecast_margin_loss,
             weighted_steps_loss,
-            weighted_conformal_loss,
+            conformal_loss,
         )
 
     def transform(self, x, max_bound_lst=None, min_bound_lst=None):
@@ -191,8 +225,7 @@ class ForecastCF:
         Returns
         -------
         Tuple[np.ndarray, np.ndarray, Dict[str, np.ndarray]]
-            Counterfactual samples, optimization losses, and metadata containing step
-            weights plus conformal prediction intervals.
+            Counterfactual samples, optimization losses, and metadata containing step weights.
         """
         try:
             print(

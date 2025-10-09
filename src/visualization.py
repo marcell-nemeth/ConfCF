@@ -88,8 +88,13 @@ class CFVisualization:
         lower_bound: np.ndarray,
         back_horizon: int,
         title: str = "Counterfactual Example",
-        conformal_upper: Optional[np.ndarray] = None,
         conformal_lower: Optional[np.ndarray] = None,
+        conformal_upper: Optional[np.ndarray] = None,
+        conformal_confidence: Optional[float] = None,
+        stage1_input: Optional[np.ndarray] = None,
+        stage1_pred: Optional[np.ndarray] = None,
+        stage1_upper: Optional[np.ndarray] = None,
+        stage1_lower: Optional[np.ndarray] = None,
     ):
         """
         Plot a single counterfactual example with bounds and predictions.
@@ -112,10 +117,20 @@ class CFVisualization:
             Number of input time steps
         title : str
             Plot title
-        conformal_upper : np.ndarray, optional
-            Upper threshold from conformal prediction interval
         conformal_lower : np.ndarray, optional
-            Lower threshold from conformal prediction interval
+            Lower bounds of conformal prediction intervals
+        conformal_upper : np.ndarray, optional
+            Upper bounds of conformal prediction intervals
+        conformal_confidence : float, optional
+            Confidence level for conformal intervals (e.g., 0.9 for 90%)
+        stage1_input : np.ndarray, optional
+            Stage 1 counterfactual input (for iterative approach)
+        stage1_pred : np.ndarray, optional
+            Stage 1 counterfactual prediction (for iterative approach)
+        stage1_upper : np.ndarray, optional
+            Stage 1 upper bound
+        stage1_lower : np.ndarray, optional
+            Stage 1 lower bound
         """
         fig, ax = plt.subplots(1, 1, figsize=self.figsize)
 
@@ -172,19 +187,57 @@ class CFVisualization:
         )
         ax.plot(forecast_indices, upper_bound.flatten(), "r--", alpha=0.7)
         ax.plot(forecast_indices, lower_bound.flatten(), "r--", alpha=0.7)
-
-        # Plot conformal intervals if available
-        if conformal_upper is not None and conformal_lower is not None:
+        
+        # Plot conformal prediction intervals if available
+        if conformal_lower is not None and conformal_upper is not None:
+            conf_label = f"Conformal Interval ({int(conformal_confidence*100)}%)" if conformal_confidence else "Conformal Interval"
             ax.fill_between(
                 forecast_indices,
                 conformal_upper.flatten(),
                 conformal_lower.flatten(),
                 alpha=0.15,
                 color="green",
-                label="Conformal Interval",
+                label=conf_label,
             )
-            ax.plot(forecast_indices, conformal_upper.flatten(), "g-.", alpha=0.7)
-            ax.plot(forecast_indices, conformal_lower.flatten(), "g-.", alpha=0.7)
+            ax.plot(forecast_indices, conformal_upper.flatten(), "g-.", alpha=0.7, linewidth=1.5)
+            ax.plot(forecast_indices, conformal_lower.flatten(), "g-.", alpha=0.7, linewidth=1.5)
+        
+        # Plot Stage 1 results if iterative approach
+        if stage1_input is not None and stage1_pred is not None:
+            # Plot Stage 1 input
+            ax.plot(
+                input_indices,
+                stage1_input.flatten()[:back_horizon],
+                color="purple",
+                linewidth=2,
+                linestyle="--",
+                label="Stage 1 CF Input",
+                alpha=0.6,
+            )
+            
+            # Plot Stage 1 prediction
+            ax.scatter(
+                forecast_indices,
+                stage1_pred.flatten(),
+                color="purple",
+                s=60,
+                label="Stage 1 CF Prediction",
+                marker="^",
+                alpha=0.7,
+            )
+            
+            # Plot Stage 1 target bounds if available
+            if stage1_upper is not None and stage1_lower is not None:
+                ax.fill_between(
+                    forecast_indices,
+                    stage1_upper.flatten(),
+                    stage1_lower.flatten(),
+                    alpha=0.15,
+                    color="purple",
+                    label="Stage 1 Target Range",
+                )
+                ax.plot(forecast_indices, stage1_upper.flatten(), "purple", linestyle=":", alpha=0.5)
+                ax.plot(forecast_indices, stage1_lower.flatten(), "purple", linestyle=":", alpha=0.5)
 
         # Vertical line separating input and forecast
         ax.axvline(x=back_horizon - 0.5, color="gray", linestyle=":", alpha=0.7)
@@ -228,10 +281,9 @@ class CFVisualization:
             cf_pred = example["cf_pred"]
             upper_bound = example["upper_bound"]
             lower_bound = example["lower_bound"]
-            conformal_upper = example.get("conformal_upper")
             conformal_lower = example.get("conformal_lower")
-            filtered_upper = example.get("filtered_upper")
-            filtered_lower = example.get("filtered_lower")
+            conformal_upper = example.get("conformal_upper")
+            conformal_confidence = example.get("conformal_confidence")
 
             # Time indices
             input_indices = np.arange(back_horizon)
@@ -305,42 +357,57 @@ class CFVisualization:
             )
             ax.plot(forecast_indices, upper_bound.flatten(), "r--", alpha=0.7)
             ax.plot(forecast_indices, lower_bound.flatten(), "r--", alpha=0.7)
-
-            # Plot conformal interval when available
-            if conformal_upper is not None and conformal_lower is not None:
+            
+            # Plot conformal prediction intervals if available
+            if conformal_lower is not None and conformal_upper is not None:
+                conf_label = f"Conformal Interval ({int(conformal_confidence*100)}%)" if conformal_confidence else "Conformal Interval"
                 ax.fill_between(
                     forecast_indices,
                     conformal_upper.flatten(),
                     conformal_lower.flatten(),
                     alpha=0.15,
                     color="green",
-                    label="Conformal Interval",
+                    label=conf_label,
                 )
-                ax.plot(forecast_indices, conformal_upper.flatten(), "g-.", alpha=0.7)
-                ax.plot(forecast_indices, conformal_lower.flatten(), "g-.", alpha=0.7)
-
-            ax.fill_between(
-                forecast_indices,
-                filtered_upper.flatten(),
-                filtered_lower.flatten(),
-                alpha=0.15,
-                color="gray",
-                label="Filtered Interval",
-            )
-            ax.plot(
-                forecast_indices,
-                filtered_upper.flatten(),
-                color="black",
-                linestyle="-.",
-                alpha=0.7,
-            )
-            ax.plot(
-                forecast_indices,
-                filtered_lower.flatten(),
-                color="black",
-                linestyle="-.",
-                alpha=0.7,
-            )
+                ax.plot(forecast_indices, conformal_upper.flatten(), "g-.", alpha=0.7, linewidth=1.5)
+                ax.plot(forecast_indices, conformal_lower.flatten(), "g-.", alpha=0.7, linewidth=1.5)
+            
+            # Plot Stage 1 results if available
+            stage1_input = example.get("stage1_input")
+            stage1_pred = example.get("stage1_pred")
+            stage1_upper = example.get("stage1_upper")
+            stage1_lower = example.get("stage1_lower")
+            
+            if stage1_input is not None and stage1_pred is not None:
+                ax.plot(
+                    input_indices,
+                    stage1_input.flatten()[:back_horizon],
+                    color="purple",
+                    linewidth=2,
+                    linestyle="--",
+                    label="Stage 1 CF Input",
+                    alpha=0.6,
+                )
+                ax.scatter(
+                    forecast_indices,
+                    stage1_pred.flatten(),
+                    color="purple",
+                    s=60,
+                    label="Stage 1 CF Prediction",
+                    marker="^",
+                    alpha=0.7,
+                )
+                if stage1_upper is not None and stage1_lower is not None:
+                    ax.fill_between(
+                        forecast_indices,
+                        stage1_upper.flatten(),
+                        stage1_lower.flatten(),
+                        alpha=0.15,
+                        color="purple",
+                        label="Stage 1 Target Range",
+                    )
+                    ax.plot(forecast_indices, stage1_upper.flatten(), "purple", linestyle=":", alpha=0.5)
+                    ax.plot(forecast_indices, stage1_lower.flatten(), "purple", linestyle=":", alpha=0.5)
 
             # Vertical line
             ax.axvline(x=back_horizon - 0.5, color="gray", linestyle=":", alpha=0.7)
@@ -409,12 +476,15 @@ class CFVisualization:
         cf_pred: np.ndarray,
         upper_bound: np.ndarray,
         lower_bound: np.ndarray,
-        filtered_upper: np.ndarray,
-        filtered_lower: np.ndarray,
         back_horizon: int,
         title: str = "Interactive Counterfactual",
-        conformal_upper: Optional[np.ndarray] = None,
         conformal_lower: Optional[np.ndarray] = None,
+        conformal_upper: Optional[np.ndarray] = None,
+        conformal_confidence: Optional[float] = None,
+        stage1_input: Optional[np.ndarray] = None,
+        stage1_pred: Optional[np.ndarray] = None,
+        stage1_upper: Optional[np.ndarray] = None,
+        stage1_lower: Optional[np.ndarray] = None,
     ):
         """
         Create an interactive plotly visualization of counterfactual example.
@@ -423,10 +493,14 @@ class CFVisualization:
         -----------
         original : np.ndarray
             Original time series
+        filtered : np.ndarray
+            Filtered time series
         counterfactual : np.ndarray
             Counterfactual time series
         original_pred : np.ndarray
             Original predictions
+        filtered_pred : np.ndarray
+            Filtered predictions
         cf_pred : np.ndarray
             Counterfactual predictions
         upper_bound : np.ndarray
@@ -437,10 +511,12 @@ class CFVisualization:
             Number of input time steps
         title : str
             Plot title
-        conformal_upper : np.ndarray, optional
-            Upper threshold from conformal interval
         conformal_lower : np.ndarray, optional
-            Lower threshold from conformal interval
+            Lower bounds of conformal prediction intervals
+        conformal_upper : np.ndarray, optional
+            Upper bounds of conformal prediction intervals
+        conformal_confidence : float, optional
+            Confidence level for conformal intervals (e.g., 0.9 for 90%)
         """
         # Time indices
         input_indices = np.arange(back_horizon)
@@ -525,21 +601,18 @@ class CFVisualization:
                 name="Desired Range",
             )
         )
-
-        if conformal_upper is not None and conformal_lower is not None:
+        
+        # Conformal prediction intervals if available
+        if conformal_lower is not None and conformal_upper is not None:
+            conf_label = f"Conformal Interval ({int(conformal_confidence*100)}%)" if conformal_confidence else "Conformal Interval"
             fig.add_trace(
                 go.Scatter(
                     x=np.concatenate([forecast_indices, forecast_indices[::-1]]),
-                    y=np.concatenate(
-                        [
-                            conformal_upper.flatten(),
-                            conformal_lower.flatten()[::-1],
-                        ]
-                    ),
+                    y=np.concatenate([conformal_upper.flatten(), conformal_lower.flatten()[::-1]]),
                     fill="toself",
                     fillcolor="rgba(0,128,0,0.15)",
                     line=dict(color="rgba(255,255,255,0)"),
-                    name="Conformal Interval",
+                    name=conf_label,
                 )
             )
             fig.add_trace(
@@ -562,42 +635,7 @@ class CFVisualization:
                     showlegend=False,
                 )
             )
-
-        fig.add_trace(
-            go.Scatter(
-                x=np.concatenate([forecast_indices, forecast_indices[::-1]]),
-                y=np.concatenate(
-                    [
-                        filtered_upper.flatten(),
-                        filtered_lower.flatten()[::-1],
-                    ]
-                ),
-                fill="toself",
-                fillcolor="rgba(128,128,128,0.15)",  # gray color
-                line=dict(color="rgba(255,255,255,0)"),
-                name="Filtered Interval",
-            )
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=forecast_indices,
-                y=filtered_upper.flatten(),
-                mode="lines",
-                name="Filtered Upper",
-                line=dict(color="gray", width=2, dash="dashdot"),
-                showlegend=False,
-            )
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=forecast_indices,
-                y=filtered_lower.flatten(),
-                mode="lines",
-                name="Filtered Lower",
-                line=dict(color="gray", width=2, dash="dashdot"),
-                showlegend=False,
-            )
-        )
+        
         # Upper bound line
         fig.add_trace(
             go.Scatter(
@@ -621,6 +659,66 @@ class CFVisualization:
                 showlegend=False,
             )
         )
+
+        # Stage 1 results if available
+        if stage1_input is not None and stage1_pred is not None:
+            # Stage 1 input
+            fig.add_trace(
+                go.Scatter(
+                    x=input_indices,
+                    y=stage1_input.flatten()[:back_horizon],
+                    mode="lines",
+                    name="Stage 1 CF Input",
+                    line=dict(color="purple", width=2, dash="dash"),
+                )
+            )
+            
+            # Stage 1 prediction
+            fig.add_trace(
+                go.Scatter(
+                    x=forecast_indices,
+                    y=stage1_pred.flatten(),
+                    mode="markers",
+                    name="Stage 1 CF Prediction",
+                    marker=dict(color="purple", size=10, symbol="triangle-up"),
+                )
+            )
+            
+            # Stage 1 target bounds
+            if stage1_upper is not None and stage1_lower is not None:
+                # Filled area
+                fig.add_trace(
+                    go.Scatter(
+                        x=forecast_indices.tolist() + forecast_indices.tolist()[::-1],
+                        y=stage1_upper.flatten().tolist() + stage1_lower.flatten().tolist()[::-1],
+                        fill="toself",
+                        fillcolor="rgba(128, 0, 128, 0.15)",
+                        line=dict(color="rgba(255,255,255,0)"),
+                        name="Stage 1 Target Range",
+                    )
+                )
+                # Upper line
+                fig.add_trace(
+                    go.Scatter(
+                        x=forecast_indices,
+                        y=stage1_upper.flatten(),
+                        mode="lines",
+                        name="Stage 1 Upper",
+                        line=dict(color="purple", width=1, dash="dot"),
+                        showlegend=False,
+                    )
+                )
+                # Lower line
+                fig.add_trace(
+                    go.Scatter(
+                        x=forecast_indices,
+                        y=stage1_lower.flatten(),
+                        mode="lines",
+                        name="Stage 1 Lower",
+                        line=dict(color="purple", width=1, dash="dot"),
+                        showlegend=False,
+                    )
+                )
 
         # Vertical line
         fig.add_vline(x=back_horizon - 0.5, line_dash="dot", line_color="gray")
