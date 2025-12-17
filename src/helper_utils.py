@@ -203,6 +203,7 @@ def cf_metrics(
     )
     proximity = euclidean_distance(X=X_test, cf_samples=cf_samples)
     compactness = compactness_score(X=X_test, cf_samples=cf_samples)
+    sparsity = sparsity_score(X=X_test, cf_samples=cf_samples)
     cumsum_auc, cumsum_valid_steps, cumsum_counts = cumulative_valid_steps(
         pred_values=z_preds, max_bounds=desired_max_lst, min_bounds=desired_min_lst
     )
@@ -211,6 +212,7 @@ def cf_metrics(
         validity,
         proximity,
         compactness,
+        sparsity,
         cumsum_valid_steps,
         cumsum_counts,
         cumsum_auc,
@@ -226,6 +228,39 @@ def compactness_score(X, cf_samples):
     c = np.isclose(X, cf_samples, atol=0.01)
     compact_lst = np.mean(c, axis=1)
     return compact_lst.mean()
+
+
+def sparsity_score(X, cf_samples, threshold=0.01):
+    """
+    Calculate sparsity as the fraction of timestamps that were modified.
+    
+    Parameters:
+    -----------
+    X : np.ndarray
+        Original samples (n_samples, n_timesteps, n_features)
+    cf_samples : np.ndarray
+        Counterfactual samples (n_samples, n_timesteps, n_features)
+    threshold : float
+        Threshold for considering a timestamp as modified
+        
+    Returns:
+    --------
+    float
+        Average fraction of modified timestamps (0 = all same, 1 = all different)
+    """
+    # Check which timestamps are different (not close)
+    different = ~np.isclose(X, cf_samples, atol=threshold)
+    
+    # Calculate fraction of modified timestamps per sample
+    # Flatten across features if multivariate
+    if len(X.shape) == 3:  # (n_samples, n_timesteps, n_features)
+        # A timestamp is modified if ANY feature is modified
+        modified_per_sample = np.any(different, axis=2).mean(axis=1)
+    else:  # (n_samples, n_timesteps)
+        modified_per_sample = different.mean(axis=1)
+    
+    # Return average across all samples
+    return modified_per_sample.mean()
 
 
 def validity_ratio(pred_values, desired_max_lst, desired_min_lst):
@@ -253,7 +288,7 @@ def cumulative_valid_steps(pred_values, max_bounds, min_bounds):
 
     valid_steps, counts = np.unique(until_steps_valid, return_counts=True)
     cumsum_counts = np.flip(np.cumsum(np.flip(counts)))
-    
+
     valid_steps, cumsum_counts = fillna_cumsum_counts(
         n_steps_total, valid_steps, cumsum_counts
     )
@@ -281,8 +316,15 @@ def fillna_cumsum_counts(n_steps_total, valid_steps, cumsum_counts):
 def reset_seeds(seed_value=39):
     import os
     import random as python_random
-    
+
     os.environ["PYTHONHASHSEED"] = str(seed_value)
     np.random.seed(seed_value)
     python_random.seed(seed_value)
     tf.random.set_seed(seed_value)
+
+
+def smooth_series(series, window=3):
+    # series shape: (back_horizon, 1) or (back_horizon,)
+    if series.ndim == 2 and series.shape[1] == 1:
+        series = series.flatten()
+    return np.convolve(series, np.ones(window) / window, mode="same").reshape(-1, 1)
