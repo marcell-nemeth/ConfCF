@@ -95,6 +95,11 @@ class CFVisualization:
         stage1_pred: Optional[np.ndarray] = None,
         stage1_upper: Optional[np.ndarray] = None,
         stage1_lower: Optional[np.ndarray] = None,
+        cf_conformal_lower: Optional[np.ndarray] = None,
+        cf_conformal_upper: Optional[np.ndarray] = None,
+        original_interval_width: Optional[np.ndarray] = None,
+        cf_interval_width: Optional[np.ndarray] = None,
+        width_reduction_achieved: Optional[np.ndarray] = None,
     ):
         """
         Plot a single counterfactual example with bounds and predictions.
@@ -188,9 +193,9 @@ class CFVisualization:
         ax.plot(forecast_indices, upper_bound.flatten(), "r--", alpha=0.7)
         ax.plot(forecast_indices, lower_bound.flatten(), "r--", alpha=0.7)
         
-        # Plot conformal prediction intervals if available
+        # Plot original conformal prediction intervals if available
         if conformal_lower is not None and conformal_upper is not None:
-            conf_label = f"Conformal Interval ({int(conformal_confidence*100)}%)" if conformal_confidence else "Conformal Interval"
+            conf_label = f"Original Conformal Interval ({int(conformal_confidence*100)}%)" if conformal_confidence else "Original Conformal Interval"
             ax.fill_between(
                 forecast_indices,
                 conformal_upper.flatten(),
@@ -201,6 +206,20 @@ class CFVisualization:
             )
             ax.plot(forecast_indices, conformal_upper.flatten(), "g-.", alpha=0.7, linewidth=1.5)
             ax.plot(forecast_indices, conformal_lower.flatten(), "g-.", alpha=0.7, linewidth=1.5)
+        
+        # Plot counterfactual conformal prediction intervals if available
+        if cf_conformal_lower is not None and cf_conformal_upper is not None:
+            cf_conf_label = f"CF Conformal Interval ({int(conformal_confidence*100)}%)" if conformal_confidence else "CF Conformal Interval"
+            ax.fill_between(
+                forecast_indices,
+                cf_conformal_upper.flatten(),
+                cf_conformal_lower.flatten(),
+                alpha=0.2,
+                color="orange",
+                label=cf_conf_label,
+            )
+            ax.plot(forecast_indices, cf_conformal_upper.flatten(), "orange", linestyle="-.", alpha=0.7, linewidth=1.5)
+            ax.plot(forecast_indices, cf_conformal_lower.flatten(), "orange", linestyle="-.", alpha=0.7, linewidth=1.5)
         
         # Plot Stage 1 results if iterative approach
         if stage1_input is not None and stage1_pred is not None:
@@ -241,6 +260,17 @@ class CFVisualization:
 
         # Vertical line separating input and forecast
         ax.axvline(x=back_horizon - 0.5, color="gray", linestyle=":", alpha=0.7)
+
+        # Add width reduction information if available
+        if (original_interval_width is not None and cf_interval_width is not None and 
+            width_reduction_achieved is not None):
+            orig_width = np.mean(original_interval_width)
+            cf_width = np.mean(cf_interval_width)
+            reduction = np.mean(width_reduction_achieved) * 100
+            
+            ax.text(0.02, 0.98, f'Width Reduction:\nOriginal: {orig_width:.4f}\nCF: {cf_width:.4f}\nAchieved: {reduction:.1f}%', 
+                   transform=ax.transAxes, verticalalignment='top',
+                   bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.8))
 
         ax.set_xlabel("Time Step")
         ax.set_ylabel("Value")
@@ -300,14 +330,15 @@ class CFVisualization:
                 label="Original Input",
                 alpha=0.8,
             )
-            ax.plot(
-                input_indices,
-                filtered.flatten()[:back_horizon],
-                "black",
-                linewidth=2,
-                label="Filtered Input",
-                alpha=0.8,
-            )
+            # Filtered input - REMOVED (not needed in width reduction approach)
+            # ax.plot(
+            #     input_indices,
+            #     filtered.flatten()[:back_horizon],
+            #     "black",
+            #     linewidth=2,
+            #     label="Filtered Input",
+            #     alpha=0.8,
+            # )
             ax.plot(
                 input_indices,
                 counterfactual.flatten()[:back_horizon],
@@ -327,15 +358,16 @@ class CFVisualization:
                 marker="o",
                 alpha=0.8,
             )
-            ax.scatter(
-                forecast_indices,
-                filtered_pred.flatten(),
-                color="black",
-                s=60,
-                label="Filtered Prediction",
-                marker="o",
-                alpha=0.8,
-            )
+            # Filtered prediction - REMOVED (not needed in width reduction approach)
+            # ax.scatter(
+            #     forecast_indices,
+            #     filtered_pred.flatten(),
+            #     color="black",
+            #     s=60,
+            #     label="Filtered Prediction",
+            #     marker="o",
+            #     alpha=0.8,
+            # )
             ax.scatter(
                 forecast_indices,
                 cf_pred.flatten(),
@@ -358,9 +390,9 @@ class CFVisualization:
             ax.plot(forecast_indices, upper_bound.flatten(), "r--", alpha=0.7)
             ax.plot(forecast_indices, lower_bound.flatten(), "r--", alpha=0.7)
             
-            # Plot conformal prediction intervals if available
+            # Plot original conformal prediction intervals if available
             if conformal_lower is not None and conformal_upper is not None:
-                conf_label = f"Conformal Interval ({int(conformal_confidence*100)}%)" if conformal_confidence else "Conformal Interval"
+                conf_label = f"Original Conformal Interval ({int(conformal_confidence*100)}%)" if conformal_confidence else "Original Conformal Interval"
                 ax.fill_between(
                     forecast_indices,
                     conformal_upper.flatten(),
@@ -371,6 +403,22 @@ class CFVisualization:
                 )
                 ax.plot(forecast_indices, conformal_upper.flatten(), "g-.", alpha=0.7, linewidth=1.5)
                 ax.plot(forecast_indices, conformal_lower.flatten(), "g-.", alpha=0.7, linewidth=1.5)
+            
+            # Plot counterfactual conformal prediction intervals if available
+            cf_conformal_lower = example.get("cf_conformal_lower")
+            cf_conformal_upper = example.get("cf_conformal_upper")
+            if cf_conformal_lower is not None and cf_conformal_upper is not None:
+                cf_conf_label = f"CF Conformal Interval ({int(conformal_confidence*100)}%)" if conformal_confidence else "CF Conformal Interval"
+                ax.fill_between(
+                    forecast_indices,
+                    cf_conformal_upper.flatten(),
+                    cf_conformal_lower.flatten(),
+                    alpha=0.2,
+                    color="orange",
+                    label=cf_conf_label,
+                )
+                ax.plot(forecast_indices, cf_conformal_upper.flatten(), "orange", linestyle="-.", alpha=0.7, linewidth=1.5)
+                ax.plot(forecast_indices, cf_conformal_lower.flatten(), "orange", linestyle="-.", alpha=0.7, linewidth=1.5)
             
             # Plot Stage 1 results if available
             stage1_input = example.get("stage1_input")
@@ -469,10 +517,10 @@ class CFVisualization:
     def plot_interactive_counterfactual(
         self,
         original: np.ndarray,
-        filtered: np.ndarray,
+        filtered: np.ndarray,  # Keep for compatibility but won't plot
         counterfactual: np.ndarray,
         original_pred: np.ndarray,
-        filtered_pred: np.ndarray,
+        filtered_pred: np.ndarray,  # Keep for compatibility but won't plot
         cf_pred: np.ndarray,
         upper_bound: np.ndarray,
         lower_bound: np.ndarray,
@@ -485,6 +533,11 @@ class CFVisualization:
         stage1_pred: Optional[np.ndarray] = None,
         stage1_upper: Optional[np.ndarray] = None,
         stage1_lower: Optional[np.ndarray] = None,
+        cf_conformal_lower: Optional[np.ndarray] = None,
+        cf_conformal_upper: Optional[np.ndarray] = None,
+        original_interval_width: Optional[np.ndarray] = None,
+        cf_interval_width: Optional[np.ndarray] = None,
+        width_reduction_achieved: Optional[np.ndarray] = None,
     ):
         """
         Create an interactive plotly visualization of counterfactual example.
@@ -512,11 +565,29 @@ class CFVisualization:
         title : str
             Plot title
         conformal_lower : np.ndarray, optional
-            Lower bounds of conformal prediction intervals
+            Lower bounds of original conformal prediction intervals
         conformal_upper : np.ndarray, optional
-            Upper bounds of conformal prediction intervals
+            Upper bounds of original conformal prediction intervals
         conformal_confidence : float, optional
             Confidence level for conformal intervals (e.g., 0.9 for 90%)
+        stage1_input : np.ndarray, optional
+            Stage 1 counterfactual input (for iterative approach)
+        stage1_pred : np.ndarray, optional
+            Stage 1 counterfactual prediction (for iterative approach)
+        stage1_upper : np.ndarray, optional
+            Stage 1 upper bound
+        stage1_lower : np.ndarray, optional
+            Stage 1 lower bound
+        cf_conformal_lower : np.ndarray, optional
+            Lower bounds of counterfactual conformal prediction intervals
+        cf_conformal_upper : np.ndarray, optional
+            Upper bounds of counterfactual conformal prediction intervals
+        original_interval_width : np.ndarray, optional
+            Width of original conformal intervals
+        cf_interval_width : np.ndarray, optional
+            Width of counterfactual conformal intervals
+        width_reduction_achieved : np.ndarray, optional
+            Percentage width reduction achieved
         """
         # Time indices
         input_indices = np.arange(back_horizon)
@@ -535,16 +606,16 @@ class CFVisualization:
             )
         )
 
-        # Filtered input series
-        fig.add_trace(
-            go.Scatter(
-                x=input_indices,
-                y=filtered.flatten()[:back_horizon],
-                mode="lines",
-                name="Filtered Input",
-                line=dict(color="black", width=3),
-            )
-        )
+        # Filtered input series - REMOVED (not needed in width reduction approach)
+        # fig.add_trace(
+        #     go.Scatter(
+        #         x=input_indices,
+        #         y=filtered.flatten()[:back_horizon],
+        #         mode="lines",
+        #         name="Filtered Input",
+        #         line=dict(color="black", width=3),
+        #     )
+        # )
 
         # Counterfactual input series
         fig.add_trace(
@@ -568,16 +639,16 @@ class CFVisualization:
             )
         )
 
-        # Filtered predictions
-        fig.add_trace(
-            go.Scatter(
-                x=forecast_indices,
-                y=filtered_pred.flatten(),
-                mode="markers",
-                name="Filtered Prediction",
-                marker=dict(color="black", size=10, symbol="circle"),
-            )
-        )
+        # Filtered predictions - REMOVED (not needed in width reduction approach)
+        # fig.add_trace(
+        #     go.Scatter(
+        #         x=forecast_indices,
+        #         y=filtered_pred.flatten(),
+        #         mode="markers",
+        #         name="Filtered Prediction",
+        #         marker=dict(color="black", size=10, symbol="circle"),
+        #     )
+        # )
 
         # Counterfactual predictions
         fig.add_trace(
@@ -602,9 +673,9 @@ class CFVisualization:
             )
         )
         
-        # Conformal prediction intervals if available
+        # Original conformal prediction intervals if available
         if conformal_lower is not None and conformal_upper is not None:
-            conf_label = f"Conformal Interval ({int(conformal_confidence*100)}%)" if conformal_confidence else "Conformal Interval"
+            conf_label = f"Original Conformal Interval ({int(conformal_confidence*100)}%)" if conformal_confidence else "Original Conformal Interval"
             fig.add_trace(
                 go.Scatter(
                     x=np.concatenate([forecast_indices, forecast_indices[::-1]]),
@@ -620,7 +691,7 @@ class CFVisualization:
                     x=forecast_indices,
                     y=conformal_upper.flatten(),
                     mode="lines",
-                    name="Conformal Upper",
+                    name="Original Conformal Upper",
                     line=dict(color="green", width=2, dash="dashdot"),
                     showlegend=False,
                 )
@@ -630,8 +701,42 @@ class CFVisualization:
                     x=forecast_indices,
                     y=conformal_lower.flatten(),
                     mode="lines",
-                    name="Conformal Lower",
+                    name="Original Conformal Lower",
                     line=dict(color="green", width=2, dash="dashdot"),
+                    showlegend=False,
+                )
+            )
+        
+        # Counterfactual conformal prediction intervals if available
+        if cf_conformal_lower is not None and cf_conformal_upper is not None:
+            cf_conf_label = f"CF Conformal Interval ({int(conformal_confidence*100)}%)" if conformal_confidence else "CF Conformal Interval"
+            fig.add_trace(
+                go.Scatter(
+                    x=np.concatenate([forecast_indices, forecast_indices[::-1]]),
+                    y=np.concatenate([cf_conformal_upper.flatten(), cf_conformal_lower.flatten()[::-1]]),
+                    fill="toself",
+                    fillcolor="rgba(255,165,0,0.2)",
+                    line=dict(color="rgba(255,255,255,0)"),
+                    name=cf_conf_label,
+                )
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=forecast_indices,
+                    y=cf_conformal_upper.flatten(),
+                    mode="lines",
+                    name="CF Conformal Upper",
+                    line=dict(color="orange", width=2, dash="dashdot"),
+                    showlegend=False,
+                )
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=forecast_indices,
+                    y=cf_conformal_lower.flatten(),
+                    mode="lines",
+                    name="CF Conformal Lower",
+                    line=dict(color="orange", width=2, dash="dashdot"),
                     showlegend=False,
                 )
             )
@@ -722,6 +827,26 @@ class CFVisualization:
 
         # Vertical line
         fig.add_vline(x=back_horizon - 0.5, line_dash="dot", line_color="gray")
+
+        # Add width reduction information as annotation if available
+        if (original_interval_width is not None and cf_interval_width is not None and 
+            width_reduction_achieved is not None):
+            orig_width = np.mean(original_interval_width)
+            cf_width = np.mean(cf_interval_width)
+            reduction = np.mean(width_reduction_achieved) * 100
+            
+            fig.add_annotation(
+                x=0.02,
+                y=0.98,
+                xref="paper",
+                yref="paper",
+                text=f"Width Reduction:<br>Original: {orig_width:.4f}<br>CF: {cf_width:.4f}<br>Achieved: {reduction:.1f}%",
+                showarrow=False,
+                font=dict(size=10),
+                bgcolor="rgba(255,255,255,0.8)",
+                bordercolor="black",
+                borderwidth=1,
+            )
 
         fig.update_layout(
             title=title,
